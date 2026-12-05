@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         咪咕 × B站全屏滚动弹幕 (Migu Bili Danmaku)
 // @namespace    https://github.com/local/migu-bili-danmaku
-// @version      1.0.6
+// @version      1.0.7
 // @description  在咪咕视频网页版全屏从右到左滚动显示 B 站任意直播间实时弹幕 + 咪咕聊天室弹幕，支持防剧透延迟与全浏览器（Safari/Chrome/Edge/Firefox/移动端）全屏接管
 // @author       migu-bili-danmaku
 // @match        https://www.miguvideo.com/*
@@ -534,11 +534,34 @@
   const WS_MSG_EVENT = '__MBD_MIGU_WS_MSGS__';
   const HOOK_STAT_EVENT = '__MBD_MIGU_HOOK_STAT__';
 
+  function tryDecodeBase64Json(str) {
+    if (typeof str !== 'string' || str.length < 12 || str.length > 65536) return null;
+    const s = str.trim();
+    // Base64 of '{"' starts with 'eyJ', '[{"' starts with 'W3si'
+    if (!/^(eyJ|W3si)[A-Za-z0-9+/_-]+=*$/.test(s)) return null;
+    try {
+      const b64 = s.replace(/-/g, '+').replace(/_/g, '/');
+      const bin = atob(b64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      const text = new TextDecoder('utf-8').decode(bytes);
+      return JSON.parse(text);
+    } catch {
+      return null;
+    }
+  }
+
   function parseLooseJsonPayloads(rawStr) {
     if (!rawStr || typeof rawStr !== 'string') return [];
     const cleaned = rawStr.replace(/\u0000/g, '').trim();
     if (!cleaned) return [];
     const results = [];
+
+    const b64Obj = tryDecodeBase64Json(cleaned);
+    if (b64Obj) {
+      results.push(b64Obj);
+      return results;
+    }
 
     // Fast path: pure JSON or single prefixed JSON (e.g. Socket.IO "42[...]")
     const firstIdx = cleaned.search(/[{\[]/);
@@ -635,10 +658,12 @@
       'comment',
       'words',
       'txt',
+      'cnt',
+      'chat',
       'content',
       'text',
     ];
-    const weakTextKeys = ['msg', 'message', 'body', 'val', 'value'];
+    const weakTextKeys = ['msg', 'message', 'body', 'val', 'value', 'c', 'm', 't'];
     const userKeys = [
       'nickName',
       'nickname',
@@ -660,6 +685,8 @@
       'user',
       'from',
       'nick',
+      'u',
+      'n',
     ];
     const chatMetaKeys = [
       'id',
@@ -749,9 +776,16 @@
       const val = obj[key];
       if (val && typeof val === 'object') {
         extractMiguChatFromJson(val, out, depth + 1, nextCtx);
-      } else if (typeof val === 'string' && val.length >= 8 && (val[0] === '{' || val[0] === '[')) {
-        for (const parsed of parseLooseJsonPayloads(val)) {
-          extractMiguChatFromJson(parsed, out, depth + 1, nextCtx);
+      } else if (typeof val === 'string' && val.length >= 8) {
+        if (val[0] === '{' || val[0] === '[') {
+          for (const parsed of parseLooseJsonPayloads(val)) {
+            extractMiguChatFromJson(parsed, out, depth + 1, nextCtx);
+          }
+        } else {
+          const b64Obj = tryDecodeBase64Json(val);
+          if (b64Obj) {
+            extractMiguChatFromJson(b64Obj, out, depth + 1, nextCtx);
+          }
         }
       }
     }
@@ -1027,11 +1061,24 @@
           if (!/chat\\.bilibili\\.com/i.test(urlStr)) {
             ws.addEventListener('message', (ev) => {
               try {
-                if (typeof ev.data === 'string' && ev.data.length >= 6) {
+                if (typeof ev.data === 'string' && ev.data.length >= 2) {
                   stats.wsText++;
-                  post({ type: WS_KEY, url: urlStr, payload: ev.data });
+                  post({ type: WS_KEY, transport: 'ws', url: urlStr, payload: ev.data });
                 } else if (ev.data && typeof ev.data.byteLength === 'number') {
                   stats.wsBin++;
+                  try {
+                    const txt = new TextDecoder('utf-8').decode(new Uint8Array(ev.data));
+                    if (txt && /[{\\[]/.test(txt)) {
+                      post({ type: WS_KEY, transport: 'ws-bin', url: urlStr, payload: txt });
+                    }
+                  } catch {}
+                } else if (typeof Blob !== 'undefined' && ev.data instanceof Blob) {
+                  stats.wsBin++;
+                  ev.data.text().then((txt) => {
+                    if (txt && /[{\\[]/.test(txt)) {
+                      post({ type: WS_KEY, transport: 'ws-blob', url: urlStr, payload: txt });
+                    }
+                  }).catch(() => {});
                 }
               } catch {}
             });
@@ -1043,8 +1090,29 @@
         window.WebSocket = WrappedWS;
       }
 
+      // Passive read-only tap on EventSource (SSE) if used for chat
+      const NativeES = window.EventSource;
+      if (typeof NativeES === 'function') {
+        const WrappedES = function (url, conf) {
+          const es = conf !== undefined ? new NativeES(url, conf) : new NativeES(url);
+          const urlStr = String(url || '');
+          es.addEventListener('message', (ev) => {
+            try {
+              if (typeof ev.data === 'string' && ev.data.length >= 6) {
+                stats.wsText++;
+                post({ type: WS_KEY, transport: 'sse', url: urlStr, payload: ev.data });
+              }
+            } catch {}
+          });
+          return es;
+        };
+        WrappedES.prototype = NativeES.prototype;
+        Object.setPrototypeOf(WrappedES, NativeES);
+        window.EventSource = WrappedES;
+      }
+
       // Passive read-only tap on Migu chat HTTP fallback endpoints (e.g. msg-chat / chatcache)
-      const chatApiRe = /msg-chat|chatcache|chatroom|danmu|barrage|comment/i;
+      const chatApiRe = /msg-chat|chatcache|chatroom|livechat|chat\\/|danmu|barrage|comment|bullet|getmsg|pullmsg/i;
       if (typeof window.fetch === 'function') {
         const origFetch = window.fetch;
         window.fetch = function (input) {
@@ -1055,8 +1123,7 @@
               if (!res || typeof res.clone !== 'function') return;
               return res.clone().text().then((txt) => {
                 if (txt && txt.length >= 10) {
-                  stats.wsText++;
-                  post({ type: WS_KEY, url: urlStr, payload: txt });
+                  post({ type: WS_KEY, transport: 'http', url: urlStr, payload: txt });
                 }
               });
             }).catch(() => {});
@@ -1077,8 +1144,7 @@
             this.addEventListener('load', function () {
               try {
                 if (typeof this.responseText === 'string' && this.responseText.length >= 10) {
-                  stats.wsText++;
-                  post({ type: WS_KEY, url: this.__mbdUrl, payload: this.responseText });
+                  post({ type: WS_KEY, transport: 'http', url: this.__mbdUrl, payload: this.responseText });
                 }
               } catch {}
             });
@@ -1309,6 +1375,8 @@
       this.canvasActive = false;
       this.hasCanvasBaseline = false;
       this.wsActive = false;
+      this.wsLiveMatched = 0;
+      this.httpHistoryLoaded = false;
       this.hookReady = false;
       this.hookStats = null;
       this.lastWsDebug = '';
@@ -1350,43 +1418,57 @@
       if (data.type === HOOK_STAT_EVENT && data.stats) {
         this.hookReady = true;
         this.hookStats = data.stats;
-        if (!this.canvasActive && !this.wsActive && !this.listEl) {
+        if (!this.canvasActive && this.wsLiveMatched === 0 && !this.listEl) {
           const s = data.stats;
           const dbg = this.lastWsDebug ? ` ${this.lastWsDebug}` : '';
+          const prefix = this.httpHistoryLoaded ? `已载入历史｜WS待匹配` : `待机`;
           this.onStatus(
             'waiting',
-            `待机 [ws:${s.wsText}/${s.wsBin} f:${s.fill}${dbg}]`
+            `${prefix} [ws:${s.wsText}/${s.wsBin}${dbg}]`
           );
         }
         return;
       }
 
       if (data.type === WS_MSG_EVENT && typeof data.payload === 'string') {
+        const transport = data.transport || 'ws';
         const urlStr = String(data.url || '');
         const isChatSource = /chat|push|danmu|barrage|im|msg|comment/i.test(urlStr);
         const payloads = parseLooseJsonPayloads(data.payload);
         let totalFound = 0;
+        const foundMsgs = [];
         for (const parsed of payloads) {
           const msgs = extractMiguChatFromJson(parsed, [], 0, { sender: '', isChatSource });
           if (!msgs.length) continue;
           totalFound += msgs.length;
-          if (!this.wsActive) {
+          for (const m of msgs) foundMsgs.push(m);
+        }
+
+        if (totalFound > 0) {
+          if (transport === 'http') {
+            this.httpHistoryLoaded = true;
+            this._attachMode = 'HTTP聊天';
+            // For initial large history dump, remember all as baseline and only scroll the newest 3
+            const fresh = foundMsgs.filter((m) => this._rememberRaw(m.raw));
+            const toEmit = fresh.length > 6 ? fresh.slice(-3) : fresh;
+            for (const m of toEmit) this._emitRawMessage(m.raw, m.body, m.color);
+          } else {
             this.wsActive = true;
-            this._attachMode = 'WS直连';
+            this.wsLiveMatched += totalFound;
+            this._attachMode = 'WS实时';
             this._detach();
-          }
-          for (const m of msgs) {
-            if (this._rememberRaw(m.raw)) {
-              this._emitRawMessage(m.raw, m.body, m.color);
+            for (const m of foundMsgs) {
+              if (this._rememberRaw(m.raw)) {
+                this._emitRawMessage(m.raw, m.body, m.color);
+              }
             }
           }
-        }
-        if (!totalFound && !this.wsActive) {
+        } else if (transport !== 'http' && this.wsLiveMatched === 0) {
           const host = urlStr.replace(/^wss?:\/\/|^https?:\/\//i, '').split('/')[0].slice(0, 26);
           const shape = payloads.length
-            ? summarizeJsonShape(payloads[0]).slice(0, 56)
-            : `raw(${data.payload.length}):${data.payload.slice(0, 24)}`;
-          this.lastWsDebug = `${host || 'ws'}=>${shape}`;
+            ? summarizeJsonShape(payloads[0]).slice(0, 64)
+            : `raw(${data.payload.length}):${data.payload.replace(/\s+/g, ' ').slice(0, 28)}`;
+          this.lastWsDebug = `${host || transport}=>${shape}`;
         }
         return;
       }
@@ -2264,7 +2346,7 @@
         <div id="mbd-panel">
           <div class="mbd-sec">
             <div class="mbd-sec-head">
-              <span>B 站直播间弹幕 <small style="opacity:0.55;font-weight:400">v1.0.6</small></span>
+              <span>B 站直播间弹幕 <small style="opacity:0.55;font-weight:400">v1.0.7</small></span>
               <label class="mbd-check">
                 <input type="checkbox" id="mbd-bili-en" /> 启用
               </label>
