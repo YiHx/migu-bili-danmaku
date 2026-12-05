@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         咪咕 × B站全屏滚动弹幕 (Migu Bili Danmaku)
 // @namespace    https://github.com/local/migu-bili-danmaku
-// @version      1.0.4
+// @version      1.0.5
 // @description  在咪咕视频网页版全屏从右到左滚动显示 B 站任意直播间实时弹幕 + 咪咕聊天室弹幕，支持防剧透延迟与全浏览器（Safari/Chrome/Edge/Firefox/移动端）全屏接管
 // @author       migu-bili-danmaku
 // @match        https://www.miguvideo.com/*
@@ -10,7 +10,7 @@
 // @grant        GM.xmlHttpRequest
 // @connect      api.bilibili.com
 // @connect      api.live.bilibili.com
-// @run-at       document-idle
+// @run-at       document-start
 // ==/UserScript==
 
 (function () {
@@ -531,6 +531,92 @@
     /进入了直播间|加入了直播间|来到直播间|送出了|送给主播|关注了主播|点亮了|点赞了|欢迎来到|系统提示|官方提示|为主播打call|分享了直播间/;
 
   const CANVAS_MSG_EVENT = '__MBD_MIGU_CANVAS_MSGS__';
+  const WS_MSG_EVENT = '__MBD_MIGU_WS_MSGS__';
+  const HOOK_STAT_EVENT = '__MBD_MIGU_HOOK_STAT__';
+
+  function extractMiguChatFromJson(obj, out = [], depth = 0) {
+    if (!obj || depth > 5 || out.length >= 20) return out;
+    if (Array.isArray(obj)) {
+      for (const item of obj) extractMiguChatFromJson(item, out, depth + 1);
+      return out;
+    }
+    if (typeof obj !== 'object') return out;
+
+    const textKeys = [
+      'content',
+      'msgContent',
+      'chatContent',
+      'commentContent',
+      'danmuContent',
+      'barrage',
+      'danmu',
+      'text',
+      'msg',
+      'message',
+      'body',
+    ];
+    const userKeys = [
+      'nickName',
+      'nickname',
+      'userName',
+      'username',
+      'uname',
+      'senderName',
+      'fromName',
+      'author',
+      'sender',
+      'user',
+      'nick',
+    ];
+
+    let msgText = '';
+    for (const k of textKeys) {
+      if (typeof obj[k] === 'string' && obj[k].trim()) {
+        const v = obj[k].trim();
+        if (v.length >= 1 && v.length <= 140 && !/^https?:\/\//i.test(v) && !/^[{\[]/.test(v)) {
+          msgText = v;
+          break;
+        }
+      }
+    }
+
+    let sender = '';
+    for (const k of userKeys) {
+      const val = obj[k];
+      if (typeof val === 'string' && val.trim() && val.length <= 40) {
+        sender = val.trim();
+        break;
+      }
+      if (val && typeof val === 'object') {
+        const nested = val.nickName || val.nickname || val.name || val.userName || val.uname;
+        if (typeof nested === 'string' && nested.trim() && nested.length <= 40) {
+          sender = nested.trim();
+          break;
+        }
+      }
+    }
+
+    if (msgText && sender) {
+      // Avoid API envelope status strings like { message: "success", user: ... }
+      if (!/^(ok|success|pong|ping|heartbeat|error|fail)$/i.test(msgText)) {
+        out.push({ raw: `${sender}：${msgText}`, body: msgText });
+      }
+    }
+
+    for (const key of Object.keys(obj)) {
+      const val = obj[key];
+      if (val && typeof val === 'object') {
+        extractMiguChatFromJson(val, out, depth + 1);
+      } else if (typeof val === 'string' && val.length >= 12 && (val[0] === '{' || val[0] === '[')) {
+        try {
+          extractMiguChatFromJson(JSON.parse(val), out, depth + 1);
+        } catch {
+          // ignore non-JSON string
+        }
+      }
+    }
+    return out;
+  }
 
   function isWhiteLikeColor(style) {
     if (!style || typeof style !== 'string') return true;
@@ -630,16 +716,22 @@
 
   function installMainWorldCanvasHook() {
     const hookSource = `(() => {
-      if (window.__MBD_CANVAS_HOOKED__) return;
-      window.__MBD_CANVAS_HOOKED__ = true;
+      if (window.__MBD_MAIN_HOOKED__) return;
+      window.__MBD_MAIN_HOOKED__ = true;
 
-      const EVENT_KEY = ${JSON.stringify(CANVAS_MSG_EVENT)};
-      const proto = window.CanvasRenderingContext2D && window.CanvasRenderingContext2D.prototype;
-      if (!proto || typeof proto.fillText !== 'function') return;
+      const CANVAS_KEY = ${JSON.stringify(CANVAS_MSG_EVENT)};
+      const WS_KEY = ${JSON.stringify(WS_MSG_EVENT)};
+      const STAT_KEY = ${JSON.stringify(HOOK_STAT_EVENT)};
+      const stats = { fill: 0, offFill: 0, draw: 0, wsText: 0, wsBin: 0 };
 
-      const origFillText = proto.fillText;
-      const origClearRect = proto.clearRect;
+      function post(payload) {
+        try {
+          window.postMessage(payload, '*');
+        } catch {}
+      }
+
       const canvasState = new WeakMap();
+      const detachedDraws = new WeakMap();
 
       function isChatCanvas(canvas) {
         if (!canvas || canvas.tagName !== 'CANVAS') return false;
@@ -670,53 +762,139 @@
         const batch = st.draws;
         st.draws = [];
         st.lastY = -1;
-        try {
-          window.postMessage({ type: EVENT_KEY, draws: batch }, '*');
-        } catch {}
+        post({ type: CANVAS_KEY, draws: batch });
       }
 
-      proto.clearRect = function (x, y, w, h) {
-        try {
-          const canvas = this.canvas;
-          if (isChatCanvas(canvas) && w >= canvas.width * 0.5 && h >= canvas.height * 0.3) {
-            const st = getState(canvas);
-            if (st.draws.length) flushCanvas(canvas, st);
-          }
-        } catch {}
-        return origClearRect.apply(this, arguments);
-      };
+      function patchContextProto(proto, isOffscreen) {
+        if (!proto || typeof proto.fillText !== 'function') return;
+        const origFillText = proto.fillText;
+        const origClearRect = proto.clearRect;
+        const origDrawImage = proto.drawImage;
 
-      proto.fillText = function (text, x, y) {
-        try {
-          const canvas = this.canvas;
-          if (text !== undefined && text !== null && isChatCanvas(canvas)) {
-            const str = String(text);
-            if (str) {
-              const st = getState(canvas);
-              const ny = Number(y) || 0;
-              if (st.lastY >= 0 && ny < st.lastY - 120 && st.draws.length >= 6) {
-                flushCanvas(canvas, st);
+        if (typeof origClearRect === 'function') {
+          proto.clearRect = function (x, y, w, h) {
+            try {
+              const canvas = this.canvas;
+              if (canvas) {
+                if (isOffscreen || canvas.isConnected === false) {
+                  if (w >= (canvas.width || 1) * 0.5 && h >= (canvas.height || 1) * 0.3) {
+                    detachedDraws.set(canvas, []);
+                  }
+                } else if (isChatCanvas(canvas) && w >= canvas.width * 0.5 && h >= canvas.height * 0.3) {
+                  const st = getState(canvas);
+                  if (st.draws.length) flushCanvas(canvas, st);
+                }
               }
-              st.lastY = ny;
-              st.draws.push({
-                text: str,
-                x: Number(x) || 0,
-                y: ny,
-                fillStyle: typeof this.fillStyle === 'string' ? this.fillStyle : '#ffffff',
-              });
-              if (st.timer) clearTimeout(st.timer);
-              st.timer = setTimeout(() => flushCanvas(canvas, st), 70);
+            } catch {}
+            return origClearRect.apply(this, arguments);
+          };
+        }
+
+        proto.fillText = function (text, x, y) {
+          try {
+            const canvas = this.canvas;
+            if (text !== undefined && text !== null && canvas) {
+              const str = String(text);
+              if (str) {
+                const entry = {
+                  text: str,
+                  x: Number(x) || 0,
+                  y: Number(y) || 0,
+                  fillStyle: typeof this.fillStyle === 'string' ? this.fillStyle : '#ffffff',
+                };
+                if (!isOffscreen && isChatCanvas(canvas)) {
+                  stats.fill++;
+                  const st = getState(canvas);
+                  if (st.lastY >= 0 && entry.y < st.lastY - 120 && st.draws.length >= 6) {
+                    flushCanvas(canvas, st);
+                  }
+                  st.lastY = entry.y;
+                  st.draws.push(entry);
+                  if (st.timer) clearTimeout(st.timer);
+                  st.timer = setTimeout(() => flushCanvas(canvas, st), 70);
+                } else if (isOffscreen || canvas.isConnected === false) {
+                  stats.offFill++;
+                  let list = detachedDraws.get(canvas);
+                  if (!list) {
+                    list = [];
+                    detachedDraws.set(canvas, list);
+                  }
+                  if (list.length < 500) list.push(entry);
+                }
+              }
             }
+          } catch {}
+          return origFillText.apply(this, arguments);
+        };
+
+        if (typeof origDrawImage === 'function' && !isOffscreen) {
+          proto.drawImage = function (src) {
+            try {
+              const dst = this.canvas;
+              if (src && dst && isChatCanvas(dst)) {
+                const srcDraws = detachedDraws.get(src);
+                if (srcDraws && srcDraws.length) {
+                  stats.draw++;
+                  // Determine destination offset (dx, dy) from drawImage overload (3, 5, or 9 args)
+                  const dx = arguments.length === 9 ? Number(arguments[5]) || 0 : Number(arguments[1]) || 0;
+                  const dy = arguments.length === 9 ? Number(arguments[6]) || 0 : Number(arguments[2]) || 0;
+                  const st = getState(dst);
+                  for (const d of srcDraws) {
+                    st.draws.push({
+                      text: d.text,
+                      x: d.x + dx,
+                      y: d.y + dy,
+                      fillStyle: d.fillStyle,
+                    });
+                  }
+                  if (st.timer) clearTimeout(st.timer);
+                  st.timer = setTimeout(() => flushCanvas(dst, st), 70);
+                }
+              }
+            } catch {}
+            return origDrawImage.apply(this, arguments);
+          };
+        }
+      }
+
+      patchContextProto(window.CanvasRenderingContext2D && window.CanvasRenderingContext2D.prototype, false);
+      if (typeof window.OffscreenCanvasRenderingContext2D === 'function') {
+        patchContextProto(window.OffscreenCanvasRenderingContext2D.prototype, true);
+      }
+
+      // Passive read-only tap on Migu's own WebSocket incoming chat frames (ignores Bilibili WS)
+      const NativeWS = window.WebSocket;
+      if (typeof NativeWS === 'function') {
+        const WrappedWS = function (url, protocols) {
+          const ws = protocols !== undefined ? new NativeWS(url, protocols) : new NativeWS(url);
+          const urlStr = String(url || '');
+          if (!/chat\\.bilibili\\.com/i.test(urlStr)) {
+            ws.addEventListener('message', (ev) => {
+              try {
+                if (typeof ev.data === 'string' && ev.data.length >= 10) {
+                  stats.wsText++;
+                  post({ type: WS_KEY, payload: ev.data });
+                } else if (ev.data && typeof ev.data.byteLength === 'number') {
+                  stats.wsBin++;
+                }
+              } catch {}
+            });
           }
-        } catch {}
-        return origFillText.apply(this, arguments);
-      };
+          return ws;
+        };
+        WrappedWS.prototype = NativeWS.prototype;
+        Object.setPrototypeOf(WrappedWS, NativeWS);
+        window.WebSocket = WrappedWS;
+      }
+
+      post({ type: STAT_KEY, stats });
+      setInterval(() => post({ type: STAT_KEY, stats }), 3000);
     })();`;
 
     try {
       const s = document.createElement('script');
       s.textContent = hookSource;
-      (document.head || document.documentElement).appendChild(s);
+      (document.documentElement || document.head).appendChild(s);
       s.remove();
     } catch {
       // ignore CSP restriction if any
@@ -930,7 +1108,10 @@
       this._attachMode = '自动识别';
       this.canvasActive = false;
       this.hasCanvasBaseline = false;
-      this._onWindowMessage = (ev) => this._handleCanvasMessage(ev);
+      this.wsActive = false;
+      this.hookReady = false;
+      this.hookStats = null;
+      this._onWindowMessage = (ev) => this._handleHookMessage(ev);
     }
 
     start() {
@@ -941,7 +1122,7 @@
       clearInterval(this.scanTimer);
       this.scanTimer = setInterval(() => {
         if (!this.enabled) return;
-        if (this.canvasActive) return;
+        if (this.canvasActive || this.wsActive) return;
         if (!this.listEl || !document.contains(this.listEl)) {
           this._tryAttach();
         }
@@ -955,14 +1136,55 @@
       this.scanTimer = null;
       this.canvasActive = false;
       this.hasCanvasBaseline = false;
+      this.wsActive = false;
       this._detach();
       this.onStatus('idle', '已关闭');
     }
 
-    _handleCanvasMessage(ev) {
+    _handleHookMessage(ev) {
       if (!this.enabled) return;
       const data = ev?.data;
-      if (!data || data.type !== CANVAS_MSG_EVENT || !Array.isArray(data.draws)) return;
+      if (!data || typeof data !== 'object') return;
+
+      if (data.type === HOOK_STAT_EVENT && data.stats) {
+        this.hookReady = true;
+        this.hookStats = data.stats;
+        if (!this.canvasActive && !this.wsActive && !this.listEl) {
+          const s = data.stats;
+          this.onStatus(
+            'waiting',
+            `画布待机 [hook:ok f:${s.fill} of:${s.offFill} d:${s.draw} ws:${s.wsText}/${s.wsBin}]`
+          );
+        }
+        return;
+      }
+
+      if (data.type === WS_MSG_EVENT && typeof data.payload === 'string') {
+        const rawStr = data.payload.trim();
+        const jsonStart = rawStr.search(/[{\[]/);
+        if (jsonStart < 0) return;
+        try {
+          const parsed = JSON.parse(rawStr.slice(jsonStart));
+          const msgs = extractMiguChatFromJson(parsed);
+          if (!msgs.length) return;
+          if (!this.wsActive) {
+            this.wsActive = true;
+            this._attachMode = 'WS直连';
+            this._detach();
+          }
+          for (const m of msgs) {
+            if (this._rememberRaw(m.raw)) {
+              this._emitRawMessage(m.raw, m.body);
+            }
+          }
+        } catch {
+          // ignore non-JSON WS frame
+        }
+        return;
+      }
+
+      if (data.type !== CANVAS_MSG_EVENT || !Array.isArray(data.draws)) return;
+      if (this.wsActive) return;
 
       const assembled = assembleCanvasDraws(data.draws);
       if (!assembled.length) return;
@@ -1024,7 +1246,7 @@
     }
 
     _tryAttach() {
-      if (!this.enabled || this.canvasActive) return;
+      if (!this.enabled || this.canvasActive || this.wsActive) return;
 
       // Prefer Migu's <canvas> chatroom if present on page
       const chatCanvas = document.querySelector(
@@ -1032,7 +1254,9 @@
       );
       if (chatCanvas) {
         chatCanvas.dataset.mbdChatCanvas = '1';
-        this.onStatus('connected', '已锁定画布聊天室，等待下一次消息刷新...');
+        if (!this.hookReady) {
+          this.onStatus('waiting', '已发现画布聊天室，等待主环境钩子响应 [hook:pending]');
+        }
         return;
       }
 
@@ -1832,7 +2056,7 @@
         <div id="mbd-panel">
           <div class="mbd-sec">
             <div class="mbd-sec-head">
-              <span>B 站直播间弹幕 <small style="opacity:0.55;font-weight:400">v1.0.4</small></span>
+              <span>B 站直播间弹幕 <small style="opacity:0.55;font-weight:400">v1.0.5</small></span>
               <label class="mbd-check">
                 <input type="checkbox" id="mbd-bili-en" /> 启用
               </label>
@@ -2280,6 +2504,17 @@
     }
   }
 
-  const app = new App();
-  app.init();
+  // Install main-world hooks immediately at document-start before Migu opens WebSocket/Canvas
+  installMainWorldCanvasHook();
+
+  const startApp = () => {
+    const app = new App();
+    app.init();
+  };
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', startApp, { once: true });
+  } else {
+    startApp();
+  }
 })();
