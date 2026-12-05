@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         咪咕 × B站全屏滚动弹幕 (Migu Bili Danmaku)
 // @namespace    https://github.com/local/migu-bili-danmaku
-// @version      1.0.0
+// @version      1.0.1
 // @description  在咪咕视频网页版全屏从右到左滚动显示 B 站任意直播间实时弹幕 + 咪咕聊天室弹幕，支持防剧透延迟与全浏览器（Safari/Chrome/Edge/Firefox/移动端）全屏接管
 // @author       migu-bili-danmaku
 // @match        https://www.miguvideo.com/*
@@ -107,16 +107,13 @@
     });
   }
 
-  async function gmGetJson(url, extraHeaders = {}) {
+  async function gmGetJson(url) {
     const res = await gmRequest({
       url,
-      headers: {
-        Accept: 'application/json',
-        Referer: 'https://live.bilibili.com/',
-        ...extraHeaders,
-      },
+      responseType: 'text',
+      headers: { Accept: 'application/json' },
     });
-    const text = res?.responseText ?? res?.response ?? '';
+    const text = res?.responseText ?? (typeof res?.response === 'string' ? res.response : '');
     if (!text) throw new Error(`空响应 (${res?.status || 'unknown'})`);
     return JSON.parse(text);
   }
@@ -371,13 +368,14 @@
               ? '轮播中'
               : '未开播';
 
-        // 2. Fetch guest buvid3 + WBI keys in parallel
+        // 2. Fetch guest buvid3 + WBI keys + current browser login UID
         const [spiRes, navRes] = await Promise.all([
           gmGetJson('https://api.bilibili.com/x/frontend/finger/spi').catch(() => null),
           gmGetJson('https://api.bilibili.com/x/web-interface/nav'),
         ]);
         if (sid !== this.sessionId) return;
 
+        const uid = Number(navRes?.data?.mid) || 0;
         const buvid3 = spiRes?.data?.b_3 || '';
         const imgUrl = navRes?.data?.wbi_img?.img_url || '';
         const subUrl = navRes?.data?.wbi_img?.sub_url || '';
@@ -387,38 +385,47 @@
           throw new Error('获取 WBI 签名密钥失败');
         }
 
-        // 3. Get Danmu WebSocket server & token
+        // 3. Get Danmu WebSocket server & token (let browser attach its own cookies naturally)
         const qs = signWbiParams({ id: this.realRoomId, type: 0 }, imgKey, subKey);
-        const dmHeaders = { Referer: `https://live.bilibili.com/${this.realRoomId}` };
-        if (buvid3) dmHeaders.Cookie = `buvid3=${buvid3}`;
         const infoRes = await gmGetJson(
-          `https://api.live.bilibili.com/xlive/web-room/v1/index/getDanmuInfo?${qs}`,
-          dmHeaders
+          `https://api.live.bilibili.com/xlive/web-room/v1/index/getDanmuInfo?${qs}`
         );
         if (sid !== this.sessionId) return;
         if (infoRes.code !== 0 || !infoRes.data?.host_list?.length) {
           throw new Error(infoRes.message || `getDanmuInfo 失败 (${infoRes.code})`);
         }
 
-        const hosts = infoRes.data.host_list;
-        const host = hosts[this.hostIndex % hosts.length];
+        // Deduplicate host_list so retries rotate across distinct servers
+        const uniqueHosts = [];
+        const seenHosts = new Set();
+        for (const h of infoRes.data.host_list) {
+          const key = `${h.host}:${h.wss_port}`;
+          if (!seenHosts.has(key)) {
+            seenHosts.add(key);
+            uniqueHosts.push(h);
+          }
+        }
+        const host = uniqueHosts[this.hostIndex % uniqueHosts.length];
         const token = infoRes.data.token;
         const wsUrl = `wss://${host.host}:${host.wss_port}/sub`;
 
-        this._openWebSocket(sid, wsUrl, token, buvid3, liveStatusText);
+        // Alternate uid (real mid vs 0) if auth ever fails due to browser cookie isolation
+        const authUid = this.retryCount % 2 === 0 ? uid : 0;
+        this._openWebSocket(sid, wsUrl, token, buvid3, authUid, liveStatusText);
       } catch (err) {
         if (sid !== this.sessionId) return;
         this._scheduleReconnect(sid, err.message || '连接失败');
       }
     }
 
-    _openWebSocket(sid, wsUrl, token, buvid3, liveStatusText) {
+    _openWebSocket(sid, wsUrl, token, buvid3, uid, liveStatusText) {
       if (!this.running || sid !== this.sessionId) return;
 
       const protover = typeof DecompressionStream !== 'undefined' ? 2 : 1;
       const ws = new WebSocket(wsUrl);
       ws.binaryType = 'arraybuffer';
       this.ws = ws;
+      let lastAuthError = '';
 
       ws.onopen = () => {
         if (sid !== this.sessionId) {
@@ -426,7 +433,7 @@
           return;
         }
         const authPayload = {
-          uid: 0,
+          uid,
           roomid: this.realRoomId,
           protover,
           platform: 'web',
@@ -462,6 +469,7 @@
               this.retryCount = 0;
               this.onStatus('connected', `房间 ${this.realRoomId} (${liveStatusText})`);
             } else {
+              lastAuthError = `认证失败 code=${msg.data?.code} (uid=${uid})`;
               ws.close();
             }
             return;
@@ -489,12 +497,13 @@
         // onclose will trigger reconnect
       };
 
-      ws.onclose = () => {
+      ws.onclose = (ev) => {
         clearInterval(this.hbTimer);
         this.hbTimer = null;
         if (!this.running || sid !== this.sessionId) return;
         this.hostIndex++;
-        this._scheduleReconnect(sid, '连接已断开，准备重连');
+        const reason = lastAuthError || `WS 断开 (${ev?.code || 0})`;
+        this._scheduleReconnect(sid, reason);
       };
     }
 
@@ -595,36 +604,82 @@
     return best;
   }
 
-  function normalizeMiguChatText(node) {
-    if (!node) return '';
+  function resolveChatListElement(container) {
+    if (!container) return null;
+    // Descend through single-child wrappers to find the element holding individual chat rows
+    let cur = container;
+    for (let depth = 0; depth < 5 && cur; depth++) {
+      const kids = Array.from(cur.children || []).filter(
+        (c) => c.tagName !== 'STYLE' && c.tagName !== 'SCRIPT'
+      );
+      if (kids.length >= 3) return cur;
+      if (kids.length === 1) {
+        cur = kids[0];
+        continue;
+      }
+      // If 2 children, pick the one that contains many text-bearing children
+      const richer = kids.find((k) => (k.children?.length || 0) >= 3);
+      if (richer) {
+        cur = richer;
+        continue;
+      }
+      break;
+    }
+    return cur;
+  }
+
+  function extractChatRowTexts(listEl) {
+    if (!listEl) return [];
+    const results = [];
+    const kids = Array.from(listEl.children || []);
+    if (kids.length >= 2) {
+      for (const row of kids) {
+        // Use textContent (not innerText) so messages are STILL captured while hidden in fullscreen!
+        const raw = (row.textContent || '').replace(/\s+/g, ' ').trim();
+        if (raw) results.push(raw);
+      }
+    } else {
+      const rawAll = listEl.textContent || '';
+      for (const line of rawAll.split(/\n+/)) {
+        const t = line.replace(/\s+/g, ' ').trim();
+        if (t) results.push(t);
+      }
+    }
+    return results;
+  }
+
+  function normalizeMiguChatText(nodeOrText) {
+    if (!nodeOrText) return '';
     let text = '';
-    if (node.nodeType === Node.ELEMENT_NODE) {
-      const candidates = node.querySelectorAll(
+    if (typeof nodeOrText === 'string') {
+      text = nodeOrText;
+    } else if (nodeOrText.nodeType === Node.ELEMENT_NODE) {
+      const candidates = nodeOrText.querySelectorAll(
         '[class*="content"], [class*="msg"], [class*="message"], [class*="word"], [class*="danmu"], [class*="comment"]'
       );
       let picked = null;
       for (const el of candidates) {
         const cls = typeof el.className === 'string' ? el.className : '';
         if (/name|nick|user|avatar|level|badge|icon|time|tag/i.test(cls)) continue;
-        const t = (el.innerText || '').trim();
+        const t = (el.textContent || '').replace(/\s+/g, ' ').trim();
         if (t && t.length <= 120) {
           picked = t;
         }
       }
-      text = picked || node.innerText || '';
-    } else if (node.nodeType === Node.TEXT_NODE) {
-      text = node.textContent || '';
+      text = picked || nodeOrText.textContent || '';
+    } else if (nodeOrText.nodeType === Node.TEXT_NODE) {
+      text = nodeOrText.textContent || '';
     }
     text = text.replace(/\s+/g, ' ').trim();
-    if (!text || text.length > 120) return '';
+    if (!text || text.length > 140) return '';
     if (/^\d{1,2}:\d{2}(:\d{2})?$/.test(text)) return '';
-    // Strip leading "nickname:" if full row text was grabbed
+    // Strip leading "nickname:" prefix (e.g. "Fabrizio Romano: 前几场早点上...")
     const colonIdx = text.search(/[:：]\s*/);
-    if (colonIdx > 0 && colonIdx <= 18 && text.length - colonIdx > 2) {
+    if (colonIdx > 0 && colonIdx <= 24 && text.length - colonIdx > 1) {
       const after = text.slice(colonIdx + 1).trim();
       if (after) text = after;
     }
-    if (!text || /^\d{1,2}:\d{2}(:\d{2})?$/.test(text)) return '';
+    if (!text || text.length > 120 || /^\d{1,2}:\d{2}(:\d{2})?$/.test(text)) return '';
     return text;
   }
 
@@ -635,8 +690,13 @@
       this.getExcludeRoot = getExcludeRoot;
       this.observer = null;
       this.targetEl = null;
+      this.listEl = null;
       this.scanTimer = null;
-      this.recentMap = new Map();
+      this.diffTimer = null;
+      this.debounceTimer = null;
+      this.seenRawQueue = [];
+      this.seenRawSet = new Set();
+      this.recentTextMap = new Map();
       this.msgCount = 0;
       this.enabled = false;
       this.picking = false;
@@ -668,7 +728,23 @@
         this.observer.disconnect();
         this.observer = null;
       }
+      clearInterval(this.diffTimer);
+      clearTimeout(this.debounceTimer);
+      this.diffTimer = null;
+      this.debounceTimer = null;
       this.targetEl = null;
+      this.listEl = null;
+    }
+
+    _rememberRaw(raw) {
+      if (this.seenRawSet.has(raw)) return false;
+      this.seenRawSet.add(raw);
+      this.seenRawQueue.push(raw);
+      if (this.seenRawQueue.length > 400) {
+        const old = this.seenRawQueue.shift();
+        this.seenRawSet.delete(old);
+      }
+      return true;
     }
 
     _tryAttach() {
@@ -695,32 +771,61 @@
     _attachTo(el, isManual) {
       this._detach();
       this.targetEl = el;
-      this.observer = new MutationObserver((mutations) => {
+      this.listEl = resolveChatListElement(el);
+      this.seenRawQueue = [];
+      this.seenRawSet.clear();
+
+      // Snapshot existing messages as baseline so we only stream NEW arrivals
+      const initialRows = extractChatRowTexts(this.listEl);
+      for (const raw of initialRows) {
+        this._rememberRaw(raw);
+      }
+
+      const scheduleScan = () => {
         if (!this.enabled) return;
-        for (const m of mutations) {
-          for (const node of m.addedNodes) {
-            this._handleAddedNode(node);
-          }
-        }
-      });
-      this.observer.observe(el, { childList: true, subtree: true });
-      this.onStatus('connected', isManual ? '已绑定（手动点选）' : '已自动绑定聊天室');
+        clearTimeout(this.debounceTimer);
+        this.debounceTimer = setTimeout(() => this._scanDiff(), 80);
+      };
+
+      this.observer = new MutationObserver(scheduleScan);
+      this.observer.observe(el, { childList: true, subtree: true, characterData: true });
+
+      // Periodic diff fallback catches virtualized / framework-batched updates reliably
+      this.diffTimer = setInterval(() => {
+        if (this.enabled) this._scanDiff();
+      }, 500);
+
+      const label = isManual ? '手动点选' : '自动绑定';
+      this.onStatus('connected', `已绑定（${label}，检测到 ${initialRows.length} 条历史，监听新消息中）`);
     }
 
-    _handleAddedNode(node) {
-      if (!node || (node.nodeType !== Node.ELEMENT_NODE && node.nodeType !== Node.TEXT_NODE)) return;
-      // Avoid handling tiny nested text fragments if parent element was already handled
-      const text = normalizeMiguChatText(node);
+    _scanDiff() {
+      if (!this.enabled || !this.targetEl) return;
+      // Re-resolve inner list in case Vue/React replaced child wrapper
+      if (!this.listEl || !this.targetEl.contains(this.listEl) || (this.listEl.children?.length || 0) < 2) {
+        this.listEl = resolveChatListElement(this.targetEl);
+      }
+      const rows = extractChatRowTexts(this.listEl);
+      for (const raw of rows) {
+        if (!this._rememberRaw(raw)) continue;
+        this._emitRawMessage(raw);
+      }
+    }
+
+    _emitRawMessage(raw) {
+      if (!raw) return;
+      if (config.miguFilterNoise && MIGU_NOISE_RE.test(raw)) return;
+      const text = normalizeMiguChatText(raw);
       if (!text) return;
       if (config.miguFilterNoise && MIGU_NOISE_RE.test(text)) return;
 
       const now = Date.now();
-      const last = this.recentMap.get(text);
-      if (last && now - last < 4000) return;
-      this.recentMap.set(text, now);
-      if (this.recentMap.size > 120) {
-        for (const [k, ts] of this.recentMap) {
-          if (now - ts > 6000) this.recentMap.delete(k);
+      const last = this.recentTextMap.get(text);
+      if (last && now - last < 2500) return;
+      this.recentTextMap.set(text, now);
+      if (this.recentTextMap.size > 150) {
+        for (const [k, ts] of this.recentTextMap) {
+          if (now - ts > 5000) this.recentTextMap.delete(k);
         }
       }
 
@@ -774,16 +879,17 @@
         // If user clicked a single message row, walk up to its scrollable/list container
         let container = target;
         let cur = target;
-        for (let i = 0; i < 4 && cur && cur !== document.body; i++) {
+        for (let i = 0; i < 6 && cur && cur !== document.body; i++) {
           const cs = getComputedStyle(cur);
-          if (
-            (cs.overflowY === 'auto' || cs.overflowY === 'scroll') &&
-            cur.children.length >= 2
-          ) {
+          const rect = cur.getBoundingClientRect();
+          if (cur.children.length >= 4 && rect.height >= 120) {
             container = cur;
             break;
           }
-          if (cur.children.length >= 4 && cur.getBoundingClientRect().height >= 140) {
+          if (
+            (cs.overflowY === 'auto' || cs.overflowY === 'scroll' || cs.overflowY === 'overlay') &&
+            rect.height >= 120
+          ) {
             container = cur;
             break;
           }
