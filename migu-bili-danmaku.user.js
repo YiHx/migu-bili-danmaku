@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         咪咕 × B站全屏滚动弹幕 (Migu Bili Danmaku)
 // @namespace    https://github.com/local/migu-bili-danmaku
-// @version      1.0.2
+// @version      1.0.3
 // @description  在咪咕视频网页版全屏从右到左滚动显示 B 站任意直播间实时弹幕 + 咪咕聊天室弹幕，支持防剧透延迟与全浏览器（Safari/Chrome/Edge/Firefox/移动端）全屏接管
 // @author       migu-bili-danmaku
 // @match        https://www.miguvideo.com/*
@@ -605,6 +605,29 @@
     return { score, count: msgRows, colonRows };
   }
 
+  function isElementVisibleOnScreen(el) {
+    if (!el) return false;
+    if (typeof getComputedStyle === 'function') {
+      const cs = getComputedStyle(el);
+      if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) === 0) {
+        return false;
+      }
+      if ('offsetParent' in el && el.offsetParent === null && cs.position !== 'fixed') {
+        return false;
+      }
+    }
+    if (typeof el.getBoundingClientRect === 'function') {
+      const rect = el.getBoundingClientRect();
+      if (rect.width < 100 || rect.height < 100) return false;
+      const vw = typeof window !== 'undefined' && window.innerWidth ? window.innerWidth : 1920;
+      const vh = typeof window !== 'undefined' && window.innerHeight ? window.innerHeight : 1080;
+      if (rect.right <= 20 || rect.left >= vw - 20 || rect.bottom <= 20 || rect.top >= vh - 20) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   function findBestMessageList(rootEl, excludeRoot) {
     if (!rootEl) return null;
     const candidates = [rootEl];
@@ -617,6 +640,9 @@
     for (const el of candidates) {
       if (el.closest?.('#mbd-root')) continue;
       if (excludeRoot && (el === excludeRoot || excludeRoot.contains?.(el))) continue;
+      // Only bind to a currently visible list (skips hidden tabs like "全站直播")
+      if (!isElementVisibleOnScreen(el)) continue;
+
       const metrics = scoreMessageListElement(el);
       if (metrics.score <= 0) continue;
       // When scanning the whole page, require strong chat-message evidence (at least 2 colon rows or chat-like class)
@@ -625,7 +651,7 @@
         const hasChatHint = /chat|comment|danmu|danmaku|barrage|msg|message|interact|bullet|discuss/i.test(attr);
         if (metrics.colonRows < 2 && !hasChatHint) continue;
         const rect = el.getBoundingClientRect?.();
-        if (rect && (rect.width < 120 || rect.height < 100 || rect.width > window.innerWidth * 0.65)) continue;
+        if (rect && rect.width > window.innerWidth * 0.65) continue;
       }
       if (!best || metrics.score > best.score) {
         best = { el, ...metrics };
@@ -897,20 +923,20 @@
         e.preventDefault();
         e.stopPropagation();
 
-        // Walk up from clicked element until we locate the actual repeating message list
-        const excludeRoot = this.getExcludeRoot();
+        // Walk strictly UP from clicked element (never scanning sibling tabs like "全站直播")
         let listEl = null;
         let cur = target;
         for (let i = 0; i < 7 && cur && cur !== document.body; i++) {
-          const found = findBestMessageList(cur, excludeRoot);
-          if (found && (found.colonRows >= 2 || found.count >= 4)) {
-            listEl = found.el;
+          const m = scoreMessageListElement(cur);
+          if (m.score > 0 && (m.colonRows >= 2 || m.count >= 4)) {
+            listEl = cur;
             break;
           }
           cur = cur.parentElement;
         }
         if (!listEl) {
-          listEl = target.parentElement || target;
+          const found = findBestMessageList(target, this.getExcludeRoot());
+          listEl = found ? found.el : target.parentElement || target;
         }
 
         const selector = buildCssSelector(listEl);
@@ -1538,7 +1564,7 @@
         <div id="mbd-panel">
           <div class="mbd-sec">
             <div class="mbd-sec-head">
-              <span>B 站直播间弹幕 <small style="opacity:0.55;font-weight:400">v1.0.2</small></span>
+              <span>B 站直播间弹幕 <small style="opacity:0.55;font-weight:400">v1.0.3</small></span>
               <label class="mbd-check">
                 <input type="checkbox" id="mbd-bili-en" /> 启用
               </label>
