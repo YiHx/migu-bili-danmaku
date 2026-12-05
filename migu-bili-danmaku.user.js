@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         咪咕 × B站全屏滚动弹幕 (Migu Bili Danmaku)
 // @namespace    https://github.com/local/migu-bili-danmaku
-// @version      1.0.3
+// @version      1.0.4
 // @description  在咪咕视频网页版全屏从右到左滚动显示 B 站任意直播间实时弹幕 + 咪咕聊天室弹幕，支持防剧透延迟与全浏览器（Safari/Chrome/Edge/Firefox/移动端）全屏接管
 // @author       migu-bili-danmaku
 // @match        https://www.miguvideo.com/*
@@ -525,10 +525,203 @@
   }
 
   /* =========================================================================
-   * 5. Migu Chatroom Observer & Visual Element Picker
+   * 5. Migu Chatroom Capture (Canvas fillText Hook + DOM Fallback + Picker)
    * ========================================================================= */
   const MIGU_NOISE_RE =
     /进入了直播间|加入了直播间|来到直播间|送出了|送给主播|关注了主播|点亮了|点赞了|欢迎来到|系统提示|官方提示|为主播打call|分享了直播间/;
+
+  const CANVAS_MSG_EVENT = '__MBD_MIGU_CANVAS_MSGS__';
+
+  function isWhiteLikeColor(style) {
+    if (!style || typeof style !== 'string') return true;
+    const s = style.trim().toLowerCase();
+    if (s === '#fff' || s === '#ffffff' || s === 'white') return true;
+    let r = 255;
+    let g = 255;
+    let b = 255;
+    const hex = s.match(/^#([0-9a-f]{6})$/);
+    if (hex) {
+      r = parseInt(hex[1].slice(0, 2), 16);
+      g = parseInt(hex[1].slice(2, 4), 16);
+      b = parseInt(hex[1].slice(4, 6), 16);
+    } else {
+      const rgb = s.match(/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/);
+      if (!rgb) return true;
+      r = Number(rgb[1]);
+      g = Number(rgb[2]);
+      b = Number(rgb[3]);
+    }
+    const max = Math.max(r, g, b);
+    const min = Math.min(r, g, b);
+    return min >= 185 && max - min <= 35;
+  }
+
+  function assembleCanvasDraws(draws) {
+    if (!draws || !draws.length) return [];
+    // 1. Cluster draws into visual horizontal lines by y coordinate (tolerance <= 6px)
+    const sorted = draws.slice().sort((a, b) => (a.y - b.y) || (a.x - b.x));
+    const lines = [];
+    for (const d of sorted) {
+      const lastLine = lines[lines.length - 1];
+      if (lastLine && Math.abs(d.y - lastLine.y) <= 6) {
+        lastLine.items.push(d);
+      } else {
+        lines.push({ y: d.y, items: [d] });
+      }
+    }
+
+    // 2. Build text & nickname/body metadata for each visual line
+    const builtLines = [];
+    for (const line of lines) {
+      line.items.sort((a, b) => a.x - b.x);
+      let full = '';
+      let whiteOnly = '';
+      let hasNonWhite = false;
+      let firstNonEmptyIsNick = false;
+      let seenFirst = false;
+
+      for (const it of line.items) {
+        const txt = String(it.text || '');
+        if (!txt) continue;
+        const white = isWhiteLikeColor(it.fillStyle);
+        if (!seenFirst && txt.trim()) {
+          seenFirst = true;
+          firstNonEmptyIsNick = !white;
+        }
+        if (!white && txt.trim()) hasNonWhite = true;
+        full += txt;
+        if (white) whiteOnly += txt;
+      }
+
+      full = full.replace(/\s+/g, ' ').trim();
+      whiteOnly = whiteOnly.replace(/\s+/g, ' ').trim();
+      if (!full) continue;
+
+      const startsWithColonNick =
+        !/^\d{1,2}[:：]\d{1,2}/.test(full) && /^.{1,26}[:：]\s*\S/.test(full);
+      builtLines.push({
+        y: line.y,
+        full,
+        whiteOnly,
+        startsNew: firstNonEmptyIsNick || startsWithColonNick,
+        hasNonWhite,
+      });
+    }
+
+    // 3. Merge wrapped continuation lines into complete chat messages
+    const messages = [];
+    for (const ln of builtLines) {
+      const prev = messages[messages.length - 1];
+      const dy = prev ? ln.y - prev.lastY : Infinity;
+      if (prev && !ln.startsNew && dy >= 0 && dy <= 60) {
+        prev.raw += ln.full;
+        if (ln.whiteOnly) prev.body += ln.whiteOnly;
+        prev.lastY = ln.y;
+      } else {
+        messages.push({
+          raw: ln.full,
+          body: ln.hasNonWhite && ln.whiteOnly ? ln.whiteOnly : ln.full,
+          lastY: ln.y,
+        });
+      }
+    }
+    return messages;
+  }
+
+  function installMainWorldCanvasHook() {
+    const hookSource = `(() => {
+      if (window.__MBD_CANVAS_HOOKED__) return;
+      window.__MBD_CANVAS_HOOKED__ = true;
+
+      const EVENT_KEY = ${JSON.stringify(CANVAS_MSG_EVENT)};
+      const proto = window.CanvasRenderingContext2D && window.CanvasRenderingContext2D.prototype;
+      if (!proto || typeof proto.fillText !== 'function') return;
+
+      const origFillText = proto.fillText;
+      const origClearRect = proto.clearRect;
+      const canvasState = new WeakMap();
+
+      function isChatCanvas(canvas) {
+        if (!canvas || canvas.tagName !== 'CANVAS') return false;
+        if (canvas.dataset && canvas.dataset.mbdChatCanvas === '1') return true;
+        if (typeof canvas.closest === 'function') {
+          if (canvas.closest('.chat-room-canvas, .chatroom-wrapper, [class*="chat-room"], [class*="chatroom"]')) {
+            return true;
+          }
+        }
+        return false;
+      }
+
+      function getState(canvas) {
+        let st = canvasState.get(canvas);
+        if (!st) {
+          st = { draws: [], timer: null, lastY: -1 };
+          canvasState.set(canvas, st);
+        }
+        return st;
+      }
+
+      function flushCanvas(canvas, st) {
+        if (st.timer) {
+          clearTimeout(st.timer);
+          st.timer = null;
+        }
+        if (!st.draws.length) return;
+        const batch = st.draws;
+        st.draws = [];
+        st.lastY = -1;
+        try {
+          window.postMessage({ type: EVENT_KEY, draws: batch }, '*');
+        } catch {}
+      }
+
+      proto.clearRect = function (x, y, w, h) {
+        try {
+          const canvas = this.canvas;
+          if (isChatCanvas(canvas) && w >= canvas.width * 0.5 && h >= canvas.height * 0.3) {
+            const st = getState(canvas);
+            if (st.draws.length) flushCanvas(canvas, st);
+          }
+        } catch {}
+        return origClearRect.apply(this, arguments);
+      };
+
+      proto.fillText = function (text, x, y) {
+        try {
+          const canvas = this.canvas;
+          if (text !== undefined && text !== null && isChatCanvas(canvas)) {
+            const str = String(text);
+            if (str) {
+              const st = getState(canvas);
+              const ny = Number(y) || 0;
+              if (st.lastY >= 0 && ny < st.lastY - 120 && st.draws.length >= 6) {
+                flushCanvas(canvas, st);
+              }
+              st.lastY = ny;
+              st.draws.push({
+                text: str,
+                x: Number(x) || 0,
+                y: ny,
+                fillStyle: typeof this.fillStyle === 'string' ? this.fillStyle : '#ffffff',
+              });
+              if (st.timer) clearTimeout(st.timer);
+              st.timer = setTimeout(() => flushCanvas(canvas, st), 70);
+            }
+          }
+        } catch {}
+        return origFillText.apply(this, arguments);
+      };
+    })();`;
+
+    try {
+      const s = document.createElement('script');
+      s.textContent = hookSource;
+      (document.head || document.documentElement).appendChild(s);
+      s.remove();
+    } catch {
+      // ignore CSP restriction if any
+    }
+  }
 
   function buildCssSelector(el) {
     if (!el || el === document.body || el === document.documentElement) return '';
@@ -735,14 +928,20 @@
       this.picking = false;
       this._pickerCleanup = null;
       this._attachMode = '自动识别';
+      this.canvasActive = false;
+      this.hasCanvasBaseline = false;
+      this._onWindowMessage = (ev) => this._handleCanvasMessage(ev);
     }
 
     start() {
       this.enabled = true;
+      installMainWorldCanvasHook();
+      window.addEventListener('message', this._onWindowMessage);
       this._tryAttach();
       clearInterval(this.scanTimer);
       this.scanTimer = setInterval(() => {
         if (!this.enabled) return;
+        if (this.canvasActive) return;
         if (!this.listEl || !document.contains(this.listEl)) {
           this._tryAttach();
         }
@@ -751,10 +950,53 @@
 
     stop() {
       this.enabled = false;
+      window.removeEventListener('message', this._onWindowMessage);
       clearInterval(this.scanTimer);
       this.scanTimer = null;
+      this.canvasActive = false;
+      this.hasCanvasBaseline = false;
       this._detach();
       this.onStatus('idle', '已关闭');
+    }
+
+    _handleCanvasMessage(ev) {
+      if (!this.enabled) return;
+      const data = ev?.data;
+      if (!data || data.type !== CANVAS_MSG_EVENT || !Array.isArray(data.draws)) return;
+
+      const assembled = assembleCanvasDraws(data.draws);
+      if (!assembled.length) return;
+
+      if (!this.canvasActive) {
+        this.canvasActive = true;
+        this._attachMode = '画布拦截';
+        this._detach();
+      }
+
+      if (!this.hasCanvasBaseline) {
+        this.hasCanvasBaseline = true;
+        for (const m of assembled) {
+          this._rememberRaw(m.raw);
+        }
+        const last = assembled[assembled.length - 1];
+        const preview = normalizeMiguChatText(last.body || last.raw);
+        this.lastSample = preview;
+        const hint = preview ? `｜最近：${preview.slice(0, 14)}` : '';
+        this.onStatus('connected', `画布监听中（${assembled.length}条${hint}）`);
+        return;
+      }
+
+      const fresh = [];
+      for (const m of assembled) {
+        if (this._rememberRaw(m.raw)) {
+          fresh.push(m);
+        }
+      }
+      // Cap burst per frame so manual scrolling up/down doesn't flood old history
+      const toEmit = fresh.length > 6 ? fresh.slice(-6) : fresh;
+      for (const m of toEmit) {
+        this._emitRawMessage(m.raw, m.body);
+      }
     }
 
     _detach() {
@@ -782,7 +1024,18 @@
     }
 
     _tryAttach() {
-      if (!this.enabled) return;
+      if (!this.enabled || this.canvasActive) return;
+
+      // Prefer Migu's <canvas> chatroom if present on page
+      const chatCanvas = document.querySelector(
+        '.chat-room-canvas canvas, .chatroom-wrapper canvas, [class*="chat-room"] canvas'
+      );
+      if (chatCanvas) {
+        chatCanvas.dataset.mbdChatCanvas = '1';
+        this.onStatus('connected', '已锁定画布聊天室，等待下一次消息刷新...');
+        return;
+      }
+
       const excludeRoot = this.getExcludeRoot();
       let picked = null;
       let isManual = false;
@@ -857,10 +1110,10 @@
       }
     }
 
-    _emitRawMessage(raw) {
+    _emitRawMessage(raw, preferredBody = '') {
       if (!raw) return;
       if (config.miguFilterNoise && MIGU_NOISE_RE.test(raw)) return;
-      const text = normalizeMiguChatText(raw);
+      const text = normalizeMiguChatText(preferredBody || raw) || normalizeMiguChatText(raw);
       if (!text) return;
       if (config.miguFilterNoise && MIGU_NOISE_RE.test(text)) return;
 
@@ -922,6 +1175,21 @@
         if (!target || target.closest('#mbd-root') || target === banner) return;
         e.preventDefault();
         e.stopPropagation();
+
+        // Support manually picking a <canvas> chatroom directly
+        const pickedCanvas =
+          target.tagName === 'CANVAS' ? target : target.querySelector?.('canvas');
+        if (pickedCanvas) {
+          installMainWorldCanvasHook();
+          pickedCanvas.dataset.mbdChatCanvas = '1';
+          this.canvasActive = false;
+          this.hasCanvasBaseline = false;
+          cleanup();
+          this.enabled = true;
+          this.onStatus('connected', '已手动锁定画布聊天室，等待新消息...');
+          if (onDone) onDone('canvas');
+          return;
+        }
 
         // Walk strictly UP from clicked element (never scanning sibling tabs like "全站直播")
         let listEl = null;
@@ -1564,7 +1832,7 @@
         <div id="mbd-panel">
           <div class="mbd-sec">
             <div class="mbd-sec-head">
-              <span>B 站直播间弹幕 <small style="opacity:0.55;font-weight:400">v1.0.3</small></span>
+              <span>B 站直播间弹幕 <small style="opacity:0.55;font-weight:400">v1.0.4</small></span>
               <label class="mbd-check">
                 <input type="checkbox" id="mbd-bili-en" /> 启用
               </label>
