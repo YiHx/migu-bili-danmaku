@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         咪咕 × B站全屏滚动弹幕 (Migu Bili Danmaku)
 // @namespace    https://github.com/local/migu-bili-danmaku
-// @version      1.0.7
+// @version      1.0.8
 // @description  在咪咕视频网页版全屏从右到左滚动显示 B 站任意直播间实时弹幕 + 咪咕聊天室弹幕，支持防剧透延迟与全浏览器（Safari/Chrome/Edge/Firefox/移动端）全屏接管
 // @author       migu-bili-danmaku
 // @match        https://www.miguvideo.com/*
@@ -533,6 +533,134 @@
   const CANVAS_MSG_EVENT = '__MBD_MIGU_CANVAS_MSGS__';
   const WS_MSG_EVENT = '__MBD_MIGU_WS_MSGS__';
   const HOOK_STAT_EVENT = '__MBD_MIGU_HOOK_STAT__';
+
+  function latin1ToBytes(str) {
+    const out = new Uint8Array(str.length);
+    for (let i = 0; i < str.length; i++) out[i] = str.charCodeAt(i) & 0xff;
+    return out;
+  }
+
+  function base64ToBytes(b64) {
+    const clean = String(b64).replace(/\s+/g, '').replace(/-/g, '+').replace(/_/g, '/');
+    const bin = atob(clean);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  async function gunzipToUtf8(bytes) {
+    const ds = new DecompressionStream('gzip');
+    const writer = ds.writable.getWriter();
+    writer.write(bytes);
+    writer.close();
+    const ab = await new Response(ds.readable).arrayBuffer();
+    return new TextDecoder('utf-8').decode(new Uint8Array(ab));
+  }
+
+  function readProtoFields(buf, onField) {
+    let at = 0;
+    const readVarint = () => {
+      let value = 0;
+      let scale = 1;
+      while (at < buf.length) {
+        const byte = buf[at++];
+        value += (byte & 127) * scale;
+        if (byte < 128) return value;
+        scale *= 128;
+      }
+      return null;
+    };
+    while (at < buf.length) {
+      const key = readVarint();
+      if (key === null) return;
+      const field = Math.floor(key / 8);
+      const wire = key % 8;
+      if (wire === 0) {
+        const val = readVarint();
+        if (val === null) return;
+        onField(field, val, 0);
+      } else if (wire === 2) {
+        const len = readVarint();
+        if (len === null || len < 0 || at + len > buf.length) return;
+        onField(field, buf.subarray(at, at + len), 2);
+        at += len;
+      } else if (wire === 1) {
+        at += 8;
+      } else if (wire === 5) {
+        at += 4;
+      } else {
+        return;
+      }
+    }
+  }
+
+  function decodeMiguLiveBroadcast(buf) {
+    const decoder = new TextDecoder('utf-8');
+    const messages = [];
+    readProtoFields(buf, (field, value, wire) => {
+      if (field !== 4 || wire !== 2) return;
+      const msg = { id: '', time: 0, content: '', extendInfo: '' };
+      readProtoFields(value, (f, v, w) => {
+        if (f === 17 && w === 2) msg.id = decoder.decode(v);
+        else if (f === 18 && w === 0) msg.time = v;
+        else if (f === 19 && w === 2) msg.content = decoder.decode(v);
+        else if (f === 24 && w === 2) msg.extendInfo = decoder.decode(v);
+      });
+      const text = msg.content.replace(/\s+/g, ' ').trim();
+      if (!text) return;
+      let color = '#ffffff';
+      if (msg.extendInfo) {
+        try {
+          const extra = JSON.parse(msg.extendInfo);
+          const c = String(extra?.c ?? extra?.textcolor ?? '').trim();
+          if (/^#[0-9a-fA-F]{6}$/.test(c)) color = c;
+        } catch {
+          // keep default white
+        }
+      }
+      const rawKey = msg.id ? `migu:${msg.id}` : `${msg.time}:${text}`;
+      messages.push({ raw: rawKey, body: text, color });
+    });
+    return messages;
+  }
+
+  async function decodeMiguPushSvrChat(frame) {
+    if (!frame || frame.svrSign !== 'PushSvrChat' || !frame.msg) return [];
+    let payload = frame.msg;
+    if (frame.compressType === 1 && typeof payload === 'string') {
+      if (typeof DecompressionStream === 'undefined') return [];
+      let gzBytes = latin1ToBytes(payload);
+      if (!(gzBytes[0] === 0x1f && gzBytes[1] === 0x8b)) {
+        try {
+          const b64Bytes = base64ToBytes(payload);
+          if (b64Bytes[0] === 0x1f && b64Bytes[1] === 0x8b) gzBytes = b64Bytes;
+        } catch {
+          // keep latin1 bytes
+        }
+      }
+      payload = await gunzipToUtf8(gzBytes);
+    }
+    const parsed = typeof payload === 'string' ? JSON.parse(payload) : payload;
+    const packets = Array.isArray(parsed) ? parsed : [parsed];
+    const results = [];
+    for (const pkt of packets) {
+      if (typeof pkt?.protobuf !== 'string' || !pkt.protobuf) continue;
+      let b64 = pkt.protobuf;
+      try {
+        b64 = decodeURIComponent(b64);
+      } catch {
+        // use raw string if already decoded
+      }
+      try {
+        const protoBytes = base64ToBytes(b64);
+        const items = decodeMiguLiveBroadcast(protoBytes);
+        for (const it of items) results.push(it);
+      } catch {
+        // ignore malformed packet
+      }
+    }
+    return results;
+  }
 
   function tryDecodeBase64Json(str) {
     if (typeof str !== 'string' || str.length < 12 || str.length > 65536) return null;
@@ -1410,7 +1538,7 @@
       this.onStatus('idle', '已关闭');
     }
 
-    _handleHookMessage(ev) {
+    async _handleHookMessage(ev) {
       if (!this.enabled) return;
       const data = ev?.data;
       if (!data || typeof data !== 'object') return;
@@ -1438,6 +1566,18 @@
         let totalFound = 0;
         const foundMsgs = [];
         for (const parsed of payloads) {
+          // 1. Native Migu wsschatpush.miguvideo.com PushSvrChat (gzip + LiveBroadcast protobuf)
+          if (parsed?.svrSign === 'PushSvrChat') {
+            try {
+              const pushMsgs = await decodeMiguPushSvrChat(parsed);
+              for (const m of pushMsgs) foundMsgs.push(m);
+              totalFound += pushMsgs.length;
+            } catch {
+              // ignore single corrupt push frame
+            }
+            continue;
+          }
+          // 2. Generic JSON chatroom / HTTP history payloads
           const msgs = extractMiguChatFromJson(parsed, [], 0, { sender: '', isChatSource });
           if (!msgs.length) continue;
           totalFound += msgs.length;
@@ -1464,11 +1604,14 @@
             }
           }
         } else if (transport !== 'http' && this.wsLiveMatched === 0) {
-          const host = urlStr.replace(/^wss?:\/\/|^https?:\/\//i, '').split('/')[0].slice(0, 26);
-          const shape = payloads.length
-            ? summarizeJsonShape(payloads[0]).slice(0, 64)
-            : `raw(${data.payload.length}):${data.payload.replace(/\s+/g, ' ').slice(0, 28)}`;
-          this.lastWsDebug = `${host || transport}=>${shape}`;
+          const isHeartbeat = payloads.some((p) => p?.msg?.data?.hbK || p?.msg?.data?.HLT);
+          if (!isHeartbeat || !this.lastWsDebug) {
+            const host = urlStr.replace(/^wss?:\/\/|^https?:\/\//i, '').split('/')[0].slice(0, 26);
+            const shape = payloads.length
+              ? summarizeJsonShape(payloads[0]).slice(0, 64)
+              : `raw(${data.payload.length}):${data.payload.replace(/\s+/g, ' ').slice(0, 28)}`;
+            this.lastWsDebug = `${host || transport}=>${shape}`;
+          }
         }
         return;
       }
@@ -2346,7 +2489,7 @@
         <div id="mbd-panel">
           <div class="mbd-sec">
             <div class="mbd-sec-head">
-              <span>B 站直播间弹幕 <small style="opacity:0.55;font-weight:400">v1.0.7</small></span>
+              <span>B 站直播间弹幕 <small style="opacity:0.55;font-weight:400">v1.0.8</small></span>
               <label class="mbd-check">
                 <input type="checkbox" id="mbd-bili-en" /> 启用
               </label>
