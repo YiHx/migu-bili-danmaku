@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         咪咕 × B站全屏滚动弹幕 (Migu Bili Danmaku)
 // @namespace    https://github.com/local/migu-bili-danmaku
-// @version      1.0.5
+// @version      1.0.6
 // @description  在咪咕视频网页版全屏从右到左滚动显示 B 站任意直播间实时弹幕 + 咪咕聊天室弹幕，支持防剧透延迟与全浏览器（Safari/Chrome/Edge/Firefox/移动端）全屏接管
 // @author       migu-bili-danmaku
 // @match        https://www.miguvideo.com/*
@@ -534,88 +534,244 @@
   const WS_MSG_EVENT = '__MBD_MIGU_WS_MSGS__';
   const HOOK_STAT_EVENT = '__MBD_MIGU_HOOK_STAT__';
 
-  function extractMiguChatFromJson(obj, out = [], depth = 0) {
-    if (!obj || depth > 5 || out.length >= 20) return out;
+  function parseLooseJsonPayloads(rawStr) {
+    if (!rawStr || typeof rawStr !== 'string') return [];
+    const cleaned = rawStr.replace(/\u0000/g, '').trim();
+    if (!cleaned) return [];
+    const results = [];
+
+    // Fast path: pure JSON or single prefixed JSON (e.g. Socket.IO "42[...]")
+    const firstIdx = cleaned.search(/[{\[]/);
+    if (firstIdx >= 0) {
+      const candidate = cleaned.slice(firstIdx);
+      try {
+        results.push(JSON.parse(candidate));
+        return results;
+      } catch {
+        // Fall through to multi-object / line-based parser
+      }
+    }
+
+    // Line-delimited or concatenated JSON objects
+    for (const line of cleaned.split(/\r?\n/)) {
+      const idx = line.search(/[{\[]/);
+      if (idx < 0) continue;
+      try {
+        results.push(JSON.parse(line.slice(idx)));
+      } catch {
+        // ignore non-JSON line
+      }
+    }
+    if (results.length) return results;
+
+    // Balanced brace scan for framed packets with trailing metadata
+    if (firstIdx >= 0) {
+      let depth = 0;
+      let inStr = false;
+      let esc = false;
+      let start = -1;
+      for (let i = firstIdx; i < cleaned.length; i++) {
+        const ch = cleaned[i];
+        if (inStr) {
+          if (esc) esc = false;
+          else if (ch === '\\') esc = true;
+          else if (ch === '"') inStr = false;
+          continue;
+        }
+        if (ch === '"') {
+          inStr = true;
+          continue;
+        }
+        if (ch === '{' || ch === '[') {
+          if (depth === 0) start = i;
+          depth++;
+        } else if (ch === '}' || ch === ']') {
+          depth--;
+          if (depth === 0 && start >= 0) {
+            try {
+              results.push(JSON.parse(cleaned.slice(start, i + 1)));
+            } catch {
+              // ignore
+            }
+            start = -1;
+          }
+        }
+      }
+    }
+    return results;
+  }
+
+  function isLikelyChatMessageText(v) {
+    if (typeof v !== 'string') return false;
+    const s = v.replace(/\s+/g, ' ').trim();
+    if (!s || s.length > 160) return false;
+    if (/^https?:\/\//i.test(s) || /^[{\[]/.test(s)) return false;
+    if (/^(ok|success|pong|ping|heartbeat|error|fail|null|true|false|scroll|top|bottom|text|chat|ack|connected|online|offline)$/i.test(s)) {
+      return false;
+    }
+    // Reject technical IDs / uppercase constants / hex tokens / pure timestamps
+    if (/^[A-Z0-9_:-]{3,}$/.test(s) && !/^\d{1,2}[-:]\d{1,2}$/.test(s)) return false;
+    if (/^[0-9a-f]{16,}$/i.test(s)) return false;
+    if (/^\d{8,}$/.test(s)) return false;
+    return true;
+  }
+
+  function extractMiguChatFromJson(obj, out = [], depth = 0, ctx = { sender: '', isChatSource: false }) {
+    if (!obj || depth > 10 || out.length >= 25) return out;
     if (Array.isArray(obj)) {
-      for (const item of obj) extractMiguChatFromJson(item, out, depth + 1);
+      for (const item of obj) extractMiguChatFromJson(item, out, depth + 1, ctx);
       return out;
     }
     if (typeof obj !== 'object') return out;
 
-    const textKeys = [
-      'content',
+    const strongTextKeys = [
       'msgContent',
       'chatContent',
       'commentContent',
       'danmuContent',
+      'barrageContent',
       'barrage',
       'danmu',
+      'comment',
+      'words',
+      'txt',
+      'content',
       'text',
-      'msg',
-      'message',
-      'body',
     ];
+    const weakTextKeys = ['msg', 'message', 'body', 'val', 'value'];
     const userKeys = [
       'nickName',
       'nickname',
       'userName',
       'username',
+      'fromUserName',
+      'sendUserName',
+      'userNick',
+      'userNickName',
       'uname',
       'senderName',
       'fromName',
+      'authorName',
+      'accountName',
+      'memberName',
+      'name',
       'author',
       'sender',
       'user',
+      'from',
       'nick',
     ];
-
-    let msgText = '';
-    for (const k of textKeys) {
-      if (typeof obj[k] === 'string' && obj[k].trim()) {
-        const v = obj[k].trim();
-        if (v.length >= 1 && v.length <= 140 && !/^https?:\/\//i.test(v) && !/^[{\[]/.test(v)) {
-          msgText = v;
-          break;
-        }
-      }
-    }
+    const chatMetaKeys = [
+      'id',
+      'msgId',
+      'messageId',
+      'chatId',
+      'time',
+      'timestamp',
+      'createTime',
+      'sendTime',
+      'color',
+      'mode',
+      'uid',
+      'userId',
+      'fromUserId',
+      'roomId',
+    ];
 
     let sender = '';
     for (const k of userKeys) {
       const val = obj[k];
-      if (typeof val === 'string' && val.trim() && val.length <= 40) {
+      if (typeof val === 'string' && val.trim() && val.length <= 40 && !/^https?:\/\//i.test(val)) {
         sender = val.trim();
         break;
       }
       if (val && typeof val === 'object') {
-        const nested = val.nickName || val.nickname || val.name || val.userName || val.uname;
+        const nested =
+          val.nickName ||
+          val.nickname ||
+          val.userName ||
+          val.username ||
+          val.name ||
+          val.uname ||
+          val.nick;
         if (typeof nested === 'string' && nested.trim() && nested.length <= 40) {
           sender = nested.trim();
           break;
         }
       }
     }
+    const effectiveSender = sender || ctx.sender;
 
-    if (msgText && sender) {
-      // Avoid API envelope status strings like { message: "success", user: ... }
-      if (!/^(ok|success|pong|ping|heartbeat|error|fail)$/i.test(msgText)) {
-        out.push({ raw: `${sender}：${msgText}`, body: msgText });
+    let msgText = '';
+    let matchedStrongKey = false;
+    for (const k of strongTextKeys) {
+      if (typeof obj[k] === 'string' && isLikelyChatMessageText(obj[k])) {
+        msgText = obj[k].replace(/\s+/g, ' ').trim();
+        matchedStrongKey = true;
+        break;
+      }
+    }
+    if (!msgText) {
+      for (const k of weakTextKeys) {
+        if (typeof obj[k] === 'string' && isLikelyChatMessageText(obj[k])) {
+          msgText = obj[k].replace(/\s+/g, ' ').trim();
+          break;
+        }
       }
     }
 
+    const hasChatMeta = chatMetaKeys.some((k) => obj[k] !== undefined && obj[k] !== null);
+    const hasCjk = /[\u4e00-\u9fa5]/.test(msgText);
+
+    if (msgText) {
+      const strongEnough =
+        Boolean(effectiveSender) ||
+        (ctx.isChatSource && matchedStrongKey && (hasChatMeta || hasCjk)) ||
+        (matchedStrongKey && hasChatMeta && hasCjk);
+
+      if (strongEnough) {
+        const idPart = obj.id || obj.msgId || obj.messageId || obj.time || '';
+        const rawKey = effectiveSender
+          ? `${effectiveSender}：${msgText}`
+          : idPart
+            ? `${idPart}:${msgText}`
+            : msgText;
+        const color =
+          typeof obj.color === 'string' && /^#[0-9a-f]{6}$/i.test(obj.color.trim())
+            ? obj.color.trim()
+            : '#ffffff';
+        out.push({ raw: rawKey, body: msgText, color });
+      }
+    }
+
+    const nextCtx = { sender: effectiveSender, isChatSource: ctx.isChatSource };
     for (const key of Object.keys(obj)) {
       const val = obj[key];
       if (val && typeof val === 'object') {
-        extractMiguChatFromJson(val, out, depth + 1);
-      } else if (typeof val === 'string' && val.length >= 12 && (val[0] === '{' || val[0] === '[')) {
-        try {
-          extractMiguChatFromJson(JSON.parse(val), out, depth + 1);
-        } catch {
-          // ignore non-JSON string
+        extractMiguChatFromJson(val, out, depth + 1, nextCtx);
+      } else if (typeof val === 'string' && val.length >= 8 && (val[0] === '{' || val[0] === '[')) {
+        for (const parsed of parseLooseJsonPayloads(val)) {
+          extractMiguChatFromJson(parsed, out, depth + 1, nextCtx);
         }
       }
     }
     return out;
+  }
+
+  function summarizeJsonShape(obj, depth = 0) {
+    if (!obj || typeof obj !== 'object' || depth > 2) return '';
+    if (Array.isArray(obj)) {
+      return obj.length ? `[${summarizeJsonShape(obj[0], depth + 1)}]` : '[]';
+    }
+    const keys = Object.keys(obj).slice(0, 8);
+    return keys
+      .map((k) => {
+        const v = obj[k];
+        if (v && typeof v === 'object') return `${k}:{${summarizeJsonShape(v, depth + 1)}}`;
+        if (typeof v === 'string' && v.length >= 6 && (v[0] === '{' || v[0] === '[')) return `${k}:<json>`;
+        return k;
+      })
+      .join(',');
   }
 
   function isWhiteLikeColor(style) {
@@ -871,9 +1027,9 @@
           if (!/chat\\.bilibili\\.com/i.test(urlStr)) {
             ws.addEventListener('message', (ev) => {
               try {
-                if (typeof ev.data === 'string' && ev.data.length >= 10) {
+                if (typeof ev.data === 'string' && ev.data.length >= 6) {
                   stats.wsText++;
-                  post({ type: WS_KEY, payload: ev.data });
+                  post({ type: WS_KEY, url: urlStr, payload: ev.data });
                 } else if (ev.data && typeof ev.data.byteLength === 'number') {
                   stats.wsBin++;
                 }
@@ -885,6 +1041,50 @@
         WrappedWS.prototype = NativeWS.prototype;
         Object.setPrototypeOf(WrappedWS, NativeWS);
         window.WebSocket = WrappedWS;
+      }
+
+      // Passive read-only tap on Migu chat HTTP fallback endpoints (e.g. msg-chat / chatcache)
+      const chatApiRe = /msg-chat|chatcache|chatroom|danmu|barrage|comment/i;
+      if (typeof window.fetch === 'function') {
+        const origFetch = window.fetch;
+        window.fetch = function (input) {
+          const urlStr = typeof input === 'string' ? input : (input && input.url) || '';
+          const p = origFetch.apply(this, arguments);
+          if (chatApiRe.test(urlStr) && !/bilibili\\.com/i.test(urlStr)) {
+            p.then((res) => {
+              if (!res || typeof res.clone !== 'function') return;
+              return res.clone().text().then((txt) => {
+                if (txt && txt.length >= 10) {
+                  stats.wsText++;
+                  post({ type: WS_KEY, url: urlStr, payload: txt });
+                }
+              });
+            }).catch(() => {});
+          }
+          return p;
+        };
+      }
+      if (window.XMLHttpRequest && window.XMLHttpRequest.prototype) {
+        const xhrProto = window.XMLHttpRequest.prototype;
+        const origOpen = xhrProto.open;
+        const origSend = xhrProto.send;
+        xhrProto.open = function (_method, url) {
+          this.__mbdUrl = String(url || '');
+          return origOpen.apply(this, arguments);
+        };
+        xhrProto.send = function () {
+          if (this.__mbdUrl && chatApiRe.test(this.__mbdUrl) && !/bilibili\\.com/i.test(this.__mbdUrl)) {
+            this.addEventListener('load', function () {
+              try {
+                if (typeof this.responseText === 'string' && this.responseText.length >= 10) {
+                  stats.wsText++;
+                  post({ type: WS_KEY, url: this.__mbdUrl, payload: this.responseText });
+                }
+              } catch {}
+            });
+          }
+          return origSend.apply(this, arguments);
+        };
       }
 
       post({ type: STAT_KEY, stats });
@@ -1111,6 +1311,7 @@
       this.wsActive = false;
       this.hookReady = false;
       this.hookStats = null;
+      this.lastWsDebug = '';
       this._onWindowMessage = (ev) => this._handleHookMessage(ev);
     }
 
@@ -1151,22 +1352,24 @@
         this.hookStats = data.stats;
         if (!this.canvasActive && !this.wsActive && !this.listEl) {
           const s = data.stats;
+          const dbg = this.lastWsDebug ? ` ${this.lastWsDebug}` : '';
           this.onStatus(
             'waiting',
-            `画布待机 [hook:ok f:${s.fill} of:${s.offFill} d:${s.draw} ws:${s.wsText}/${s.wsBin}]`
+            `待机 [ws:${s.wsText}/${s.wsBin} f:${s.fill}${dbg}]`
           );
         }
         return;
       }
 
       if (data.type === WS_MSG_EVENT && typeof data.payload === 'string') {
-        const rawStr = data.payload.trim();
-        const jsonStart = rawStr.search(/[{\[]/);
-        if (jsonStart < 0) return;
-        try {
-          const parsed = JSON.parse(rawStr.slice(jsonStart));
-          const msgs = extractMiguChatFromJson(parsed);
-          if (!msgs.length) return;
+        const urlStr = String(data.url || '');
+        const isChatSource = /chat|push|danmu|barrage|im|msg|comment/i.test(urlStr);
+        const payloads = parseLooseJsonPayloads(data.payload);
+        let totalFound = 0;
+        for (const parsed of payloads) {
+          const msgs = extractMiguChatFromJson(parsed, [], 0, { sender: '', isChatSource });
+          if (!msgs.length) continue;
+          totalFound += msgs.length;
           if (!this.wsActive) {
             this.wsActive = true;
             this._attachMode = 'WS直连';
@@ -1174,11 +1377,16 @@
           }
           for (const m of msgs) {
             if (this._rememberRaw(m.raw)) {
-              this._emitRawMessage(m.raw, m.body);
+              this._emitRawMessage(m.raw, m.body, m.color);
             }
           }
-        } catch {
-          // ignore non-JSON WS frame
+        }
+        if (!totalFound && !this.wsActive) {
+          const host = urlStr.replace(/^wss?:\/\/|^https?:\/\//i, '').split('/')[0].slice(0, 26);
+          const shape = payloads.length
+            ? summarizeJsonShape(payloads[0]).slice(0, 56)
+            : `raw(${data.payload.length}):${data.payload.slice(0, 24)}`;
+          this.lastWsDebug = `${host || 'ws'}=>${shape}`;
         }
         return;
       }
@@ -1334,7 +1542,7 @@
       }
     }
 
-    _emitRawMessage(raw, preferredBody = '') {
+    _emitRawMessage(raw, preferredBody = '', color = '#ffffff') {
       if (!raw) return;
       if (config.miguFilterNoise && MIGU_NOISE_RE.test(raw)) return;
       const text = normalizeMiguChatText(preferredBody || raw) || normalizeMiguChatText(raw);
@@ -1354,7 +1562,7 @@
       this.msgCount++;
       this.lastSample = text;
       this.onStatus('connected', `运行中（${this._attachMode}｜最新：${text.slice(0, 14)}）`);
-      this.onDanmaku({ text, color: '#ffffff', source: 'migu' });
+      this.onDanmaku({ text, color: color || '#ffffff', source: 'migu' });
     }
 
     startPicker(onDone) {
@@ -2056,7 +2264,7 @@
         <div id="mbd-panel">
           <div class="mbd-sec">
             <div class="mbd-sec-head">
-              <span>B 站直播间弹幕 <small style="opacity:0.55;font-weight:400">v1.0.5</small></span>
+              <span>B 站直播间弹幕 <small style="opacity:0.55;font-weight:400">v1.0.6</small></span>
               <label class="mbd-check">
                 <input type="checkbox" id="mbd-bili-en" /> 启用
               </label>
