@@ -1,0 +1,1868 @@
+// ==UserScript==
+// @name         咪咕 × B站全屏滚动弹幕 (Migu Bili Danmaku)
+// @namespace    https://github.com/local/migu-bili-danmaku
+// @version      1.0.0
+// @description  在咪咕视频网页版全屏从右到左滚动显示 B 站任意直播间实时弹幕 + 咪咕聊天室弹幕，支持防剧透延迟与全浏览器（Safari/Chrome/Edge/Firefox/移动端）全屏接管
+// @author       migu-bili-danmaku
+// @match        https://www.miguvideo.com/*
+// @match        https://m.miguvideo.com/*
+// @grant        GM_xmlhttpRequest
+// @grant        GM.xmlHttpRequest
+// @connect      api.bilibili.com
+// @connect      api.live.bilibili.com
+// @run-at       document-idle
+// ==/UserScript==
+
+(function () {
+  'use strict';
+
+  if (window.__MBD_LOADED__) return;
+  window.__MBD_LOADED__ = true;
+
+  /* =========================================================================
+   * 1. Config & Persistence
+   * ========================================================================= */
+  const STORAGE_KEY = 'mbd_config_v1';
+
+  const DEFAULT_CONFIG = {
+    enabled: true,
+    biliEnabled: true,
+    biliRoomInput: '',
+    biliDelaySec: 0,
+    miguEnabled: true,
+    miguChatSelector: '',
+    miguFilterNoise: true,
+    fontSize: 24,
+    opacity: 0.9,
+    durationSec: 9,
+    areaRatio: 0.45,
+    maxOnScreen: 45,
+    keepColor: true,
+    showSourceTag: false,
+  };
+
+  function loadConfig() {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (!raw) return { ...DEFAULT_CONFIG };
+      return { ...DEFAULT_CONFIG, ...JSON.parse(raw) };
+    } catch {
+      return { ...DEFAULT_CONFIG };
+    }
+  }
+
+  function saveConfig(cfg) {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(cfg));
+    } catch {
+      // ignore quota / private mode errors
+    }
+  }
+
+  const config = loadConfig();
+
+  /* =========================================================================
+   * 2. Cross-Manager Network Helper (Safari Userscripts / Stay / TM / VM)
+   * ========================================================================= */
+  function gmRequest(details) {
+    const fn =
+      typeof GM_xmlhttpRequest === 'function'
+        ? GM_xmlhttpRequest
+        : typeof GM !== 'undefined' && typeof GM.xmlHttpRequest === 'function'
+          ? GM.xmlHttpRequest.bind(GM)
+          : null;
+
+    if (!fn) {
+      return Promise.reject(
+        new Error('未检测到 GM_xmlhttpRequest，请确认在油猴/Userscripts 扩展中运行')
+      );
+    }
+
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const done = (ok, val) => {
+        if (settled) return;
+        settled = true;
+        if (ok) resolve(val);
+        else reject(val);
+      };
+      try {
+        const ret = fn({
+          method: 'GET',
+          timeout: 10000,
+          ...details,
+          onload: (res) => done(true, res),
+          onerror: (err) => done(false, err instanceof Error ? err : new Error('跨域请求失败')),
+          ontimeout: () => done(false, new Error('请求超时')),
+        });
+        if (ret && typeof ret.then === 'function') {
+          ret.then(
+            (res) => done(true, res),
+            (err) => done(false, err instanceof Error ? err : new Error(String(err)))
+          );
+        }
+      } catch (err) {
+        done(false, err);
+      }
+    });
+  }
+
+  async function gmGetJson(url, extraHeaders = {}) {
+    const res = await gmRequest({
+      url,
+      headers: {
+        Accept: 'application/json',
+        Referer: 'https://live.bilibili.com/',
+        ...extraHeaders,
+      },
+    });
+    const text = res?.responseText ?? res?.response ?? '';
+    if (!text) throw new Error(`空响应 (${res?.status || 'unknown'})`);
+    return JSON.parse(text);
+  }
+
+  /* =========================================================================
+   * 3. Pure-JS MD5 & Bilibili WBI Signing (Zero External Dependencies)
+   * ========================================================================= */
+  const MD5_S = [
+    7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+    5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+    4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+    6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+  ];
+  const MD5_K = Array.from({ length: 64 }, (_, i) =>
+    Math.floor(Math.abs(Math.sin(i + 1)) * 0x100000000) >>> 0
+  );
+
+  function md5Hex(input) {
+    const msg = new TextEncoder().encode(input);
+    const bitLen = msg.length * 8;
+    const padLen = ((56 - ((msg.length + 1) % 64)) + 64) % 64;
+    const buf = new Uint8Array(msg.length + 1 + padLen + 8);
+    buf.set(msg);
+    buf[msg.length] = 0x80;
+
+    const view = new DataView(buf.buffer);
+    view.setUint32(buf.length - 8, bitLen >>> 0, true);
+    view.setUint32(buf.length - 4, Math.floor(bitLen / 0x100000000) >>> 0, true);
+
+    let a0 = 0x67452301;
+    let b0 = 0xefcdab89;
+    let c0 = 0x98badcfe;
+    let d0 = 0x10325476;
+
+    for (let offset = 0; offset < buf.length; offset += 64) {
+      const M = new Uint32Array(16);
+      for (let j = 0; j < 16; j++) {
+        M[j] = view.getUint32(offset + j * 4, true);
+      }
+      let A = a0;
+      let B = b0;
+      let C = c0;
+      let D = d0;
+
+      for (let i = 0; i < 64; i++) {
+        let F;
+        let g;
+        if (i < 16) {
+          F = (B & C) | (~B & D);
+          g = i;
+        } else if (i < 32) {
+          F = (D & B) | (~D & C);
+          g = (5 * i + 1) % 16;
+        } else if (i < 48) {
+          F = B ^ C ^ D;
+          g = (3 * i + 5) % 16;
+        } else {
+          F = C ^ (B | ~D);
+          g = (7 * i) % 16;
+        }
+        F = (F + A + MD5_K[i] + M[g]) >>> 0;
+        A = D;
+        D = C;
+        C = B;
+        const s = MD5_S[i];
+        B = (B + (((F << s) | (F >>> (32 - s))) >>> 0)) >>> 0;
+      }
+
+      a0 = (a0 + A) >>> 0;
+      b0 = (b0 + B) >>> 0;
+      c0 = (c0 + C) >>> 0;
+      d0 = (d0 + D) >>> 0;
+    }
+
+    const out = new Uint8Array(16);
+    const ov = new DataView(out.buffer);
+    ov.setUint32(0, a0, true);
+    ov.setUint32(4, b0, true);
+    ov.setUint32(8, c0, true);
+    ov.setUint32(12, d0, true);
+    return Array.from(out, (b) => b.toString(16).padStart(2, '0')).join('');
+  }
+
+  const WBI_MIXIN_TAB = [
+    46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35,
+    27, 43, 5, 49, 33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13,
+    37, 48, 7, 16, 24, 55, 40, 61, 26, 17, 0, 1, 60, 51, 30, 4,
+    22, 25, 54, 21, 56, 59, 6, 63, 57, 62, 11, 36, 20, 34, 44, 52,
+  ];
+
+  function signWbiParams(params, imgKey, subKey) {
+    const raw = imgKey + subKey;
+    const mixinKey = WBI_MIXIN_TAB.map((i) => raw[i] || '').join('').slice(0, 32);
+    const payload = { ...params, wts: Math.round(Date.now() / 1000) };
+    const query = Object.keys(payload)
+      .sort()
+      .map((k) => {
+        const v = String(payload[k]).replace(/[!'()*]/g, '');
+        return `${encodeURIComponent(k)}=${encodeURIComponent(v)}`;
+      })
+      .join('&');
+    const wRid = md5Hex(query + mixinKey);
+    return `${query}&w_rid=${wRid}`;
+  }
+
+  function parseBiliRoomId(raw) {
+    if (!raw) return null;
+    const s = String(raw).trim();
+    const m = s.match(/(?:live\.bilibili\.com\/(?:blanc\/|h5\/)?)?(\d{1,12})/);
+    return m ? Number(m[1]) : null;
+  }
+
+  /* =========================================================================
+   * 4. Bilibili Live WebSocket Client (Zero-Cookie WBI + Native Zlib Inflate)
+   * ========================================================================= */
+  function encodeBiliPacket(op, body) {
+    const bodyStr = typeof body === 'string' ? body : JSON.stringify(body);
+    const bodyBytes = new TextEncoder().encode(bodyStr);
+    const buf = new ArrayBuffer(16 + bodyBytes.length);
+    const dv = new DataView(buf);
+    dv.setUint32(0, 16 + bodyBytes.length);
+    dv.setUint16(4, 16);
+    dv.setUint16(6, 1);
+    dv.setUint32(8, op);
+    dv.setUint32(12, 1);
+    new Uint8Array(buf, 16).set(bodyBytes);
+    return buf;
+  }
+
+  async function inflateZlib(bytes) {
+    const ds = new DecompressionStream('deflate');
+    const writer = ds.writable.getWriter();
+    writer.write(bytes);
+    writer.close();
+    const ab = await new Response(ds.readable).arrayBuffer();
+    return new Uint8Array(ab);
+  }
+
+  async function decodeBiliPackets(u8, onJson) {
+    const decoder = new TextDecoder();
+    let offset = 0;
+    while (offset + 16 <= u8.length) {
+      const dv = new DataView(u8.buffer, u8.byteOffset + offset, u8.byteLength - offset);
+      const pktLen = dv.getUint32(0);
+      const hdrLen = dv.getUint16(4);
+      const protover = dv.getUint16(6);
+      const op = dv.getUint32(8);
+      if (pktLen < 16 || hdrLen < 16 || offset + pktLen > u8.length) break;
+
+      const body = u8.subarray(offset + hdrLen, offset + pktLen);
+      if (op === 5) {
+        if (protover === 0) {
+          try {
+            onJson(JSON.parse(decoder.decode(body)));
+          } catch {
+            // ignore malformed JSON
+          }
+        } else if (protover === 2 && typeof DecompressionStream !== 'undefined') {
+          try {
+            const inner = await inflateZlib(body);
+            await decodeBiliPackets(inner, onJson);
+          } catch {
+            // ignore corrupt deflate block
+          }
+        }
+      } else if (op === 8) {
+        try {
+          onJson({ cmd: '__AUTH_REPLY__', data: JSON.parse(decoder.decode(body)) });
+        } catch {
+          // ignore
+        }
+      }
+      offset += pktLen;
+    }
+  }
+
+  class BiliLiveClient {
+    constructor({ onDanmaku, onStatus }) {
+      this.onDanmaku = onDanmaku;
+      this.onStatus = onStatus;
+      this.ws = null;
+      this.hbTimer = null;
+      this.reconnectTimer = null;
+      this.running = false;
+      this.roomId = null;
+      this.realRoomId = null;
+      this.hostIndex = 0;
+      this.retryCount = 0;
+      this.msgCount = 0;
+      this.sessionId = 0;
+    }
+
+    async connect(input) {
+      const parsed = parseBiliRoomId(input);
+      if (!parsed) {
+        this.onStatus('error', '请输入有效的 B 站直播间号或链接');
+        return;
+      }
+      this.disconnect(true);
+      this.running = true;
+      this.roomId = parsed;
+      this.hostIndex = 0;
+      this.retryCount = 0;
+      this.msgCount = 0;
+      const sid = ++this.sessionId;
+
+      await this._startSession(sid);
+    }
+
+    disconnect(silent = false) {
+      this.running = false;
+      this.sessionId++;
+      clearInterval(this.hbTimer);
+      clearTimeout(this.reconnectTimer);
+      this.hbTimer = null;
+      this.reconnectTimer = null;
+      if (this.ws) {
+        try {
+          this.ws.onopen = null;
+          this.ws.onmessage = null;
+          this.ws.onerror = null;
+          this.ws.onclose = null;
+          this.ws.close();
+        } catch {
+          // ignore
+        }
+        this.ws = null;
+      }
+      if (!silent) {
+        this.onStatus('idle', '未连接');
+      }
+    }
+
+    async _startSession(sid) {
+      if (!this.running || sid !== this.sessionId) return;
+      this.onStatus('connecting', `连接房间 ${this.roomId}...`);
+
+      try {
+        // 1. Resolve real room ID + live status
+        const initRes = await gmGetJson(
+          `https://api.live.bilibili.com/room/v1/Room/room_init?id=${this.roomId}`
+        );
+        if (sid !== this.sessionId) return;
+        if (initRes.code !== 0 || !initRes.data?.room_id) {
+          throw new Error(initRes.message || '直播间不存在');
+        }
+        this.realRoomId = initRes.data.room_id;
+        const liveStatusText =
+          initRes.data.live_status === 1
+            ? '直播中'
+            : initRes.data.live_status === 2
+              ? '轮播中'
+              : '未开播';
+
+        // 2. Fetch guest buvid3 + WBI keys in parallel
+        const [spiRes, navRes] = await Promise.all([
+          gmGetJson('https://api.bilibili.com/x/frontend/finger/spi').catch(() => null),
+          gmGetJson('https://api.bilibili.com/x/web-interface/nav'),
+        ]);
+        if (sid !== this.sessionId) return;
+
+        const buvid3 = spiRes?.data?.b_3 || '';
+        const imgUrl = navRes?.data?.wbi_img?.img_url || '';
+        const subUrl = navRes?.data?.wbi_img?.sub_url || '';
+        const imgKey = imgUrl.slice(imgUrl.lastIndexOf('/') + 1, imgUrl.lastIndexOf('.'));
+        const subKey = subUrl.slice(subUrl.lastIndexOf('/') + 1, subUrl.lastIndexOf('.'));
+        if (!imgKey || !subKey) {
+          throw new Error('获取 WBI 签名密钥失败');
+        }
+
+        // 3. Get Danmu WebSocket server & token
+        const qs = signWbiParams({ id: this.realRoomId, type: 0 }, imgKey, subKey);
+        const dmHeaders = { Referer: `https://live.bilibili.com/${this.realRoomId}` };
+        if (buvid3) dmHeaders.Cookie = `buvid3=${buvid3}`;
+        const infoRes = await gmGetJson(
+          `https://api.live.bilibili.com/xlive/web-room/v1/index/getDanmuInfo?${qs}`,
+          dmHeaders
+        );
+        if (sid !== this.sessionId) return;
+        if (infoRes.code !== 0 || !infoRes.data?.host_list?.length) {
+          throw new Error(infoRes.message || `getDanmuInfo 失败 (${infoRes.code})`);
+        }
+
+        const hosts = infoRes.data.host_list;
+        const host = hosts[this.hostIndex % hosts.length];
+        const token = infoRes.data.token;
+        const wsUrl = `wss://${host.host}:${host.wss_port}/sub`;
+
+        this._openWebSocket(sid, wsUrl, token, buvid3, liveStatusText);
+      } catch (err) {
+        if (sid !== this.sessionId) return;
+        this._scheduleReconnect(sid, err.message || '连接失败');
+      }
+    }
+
+    _openWebSocket(sid, wsUrl, token, buvid3, liveStatusText) {
+      if (!this.running || sid !== this.sessionId) return;
+
+      const protover = typeof DecompressionStream !== 'undefined' ? 2 : 1;
+      const ws = new WebSocket(wsUrl);
+      ws.binaryType = 'arraybuffer';
+      this.ws = ws;
+
+      ws.onopen = () => {
+        if (sid !== this.sessionId) {
+          ws.close();
+          return;
+        }
+        const authPayload = {
+          uid: 0,
+          roomid: this.realRoomId,
+          protover,
+          platform: 'web',
+          type: 2,
+          key: token,
+        };
+        if (buvid3) authPayload.buvid = buvid3;
+        ws.send(encodeBiliPacket(7, authPayload));
+
+        clearInterval(this.hbTimer);
+        this.hbTimer = setInterval(() => {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(encodeBiliPacket(2, '[object Object]'));
+          }
+        }, 30000);
+      };
+
+      ws.onmessage = async (ev) => {
+        if (sid !== this.sessionId || !ev.data) return;
+        let bytes = null;
+        if (typeof ev.data.byteLength === 'number') {
+          bytes = ArrayBuffer.isView(ev.data)
+            ? new Uint8Array(ev.data.buffer, ev.data.byteOffset, ev.data.byteLength)
+            : new Uint8Array(ev.data);
+        } else if (typeof Blob !== 'undefined' && ev.data instanceof Blob) {
+          bytes = new Uint8Array(await ev.data.arrayBuffer());
+        }
+        if (!bytes) return;
+        await decodeBiliPackets(bytes, (msg) => {
+          if (sid !== this.sessionId) return;
+          if (msg.cmd === '__AUTH_REPLY__') {
+            if (msg.data?.code === 0) {
+              this.retryCount = 0;
+              this.onStatus('connected', `房间 ${this.realRoomId} (${liveStatusText})`);
+            } else {
+              ws.close();
+            }
+            return;
+          }
+          if (typeof msg.cmd === 'string' && msg.cmd.startsWith('DANMU_MSG')) {
+            const text = String(msg.info?.[1] || '').trim();
+            if (!text) return;
+            const colorInt = Number(msg.info?.[0]?.[3]);
+            const color =
+              Number.isFinite(colorInt) && colorInt > 0
+                ? '#' + colorInt.toString(16).padStart(6, '0')
+                : '#ffffff';
+            this.msgCount++;
+            this.onDanmaku({ text, color, source: 'bili' });
+          } else if (msg.cmd === 'SUPER_CHAT_MESSAGE' && msg.data?.message) {
+            const text = String(msg.data.message).trim();
+            if (!text) return;
+            this.msgCount++;
+            this.onDanmaku({ text: `★ ${text}`, color: '#fde047', source: 'bili' });
+          }
+        });
+      };
+
+      ws.onerror = () => {
+        // onclose will trigger reconnect
+      };
+
+      ws.onclose = () => {
+        clearInterval(this.hbTimer);
+        this.hbTimer = null;
+        if (!this.running || sid !== this.sessionId) return;
+        this.hostIndex++;
+        this._scheduleReconnect(sid, '连接已断开，准备重连');
+      };
+    }
+
+    _scheduleReconnect(sid, reason) {
+      if (!this.running || sid !== this.sessionId) return;
+      this.retryCount++;
+      const delayMs = Math.min(30000, 3000 * Math.pow(1.6, Math.min(this.retryCount - 1, 5)));
+      this.onStatus('reconnecting', `${reason}（${Math.round(delayMs / 1000)}s 后重试）`);
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = setTimeout(() => {
+        this._startSession(sid);
+      }, delayMs);
+    }
+  }
+
+  /* =========================================================================
+   * 5. Migu Chatroom Observer & Visual Element Picker
+   * ========================================================================= */
+  const MIGU_NOISE_RE =
+    /进入了直播间|加入了直播间|来到直播间|送出了|送给主播|关注了主播|点亮了|点赞了|欢迎来到|系统提示|官方提示|为主播打call|分享了直播间/;
+
+  function buildCssSelector(el) {
+    if (!el || el === document.body || el === document.documentElement) return '';
+    if (el.id && /^[a-zA-Z][\w-]*$/.test(el.id) && document.querySelectorAll(`#${el.id}`).length === 1) {
+      return `#${el.id}`;
+    }
+    const parts = [];
+    let cur = el;
+    let depth = 0;
+    while (cur && cur !== document.body && depth < 5) {
+      let seg = cur.tagName.toLowerCase();
+      if (cur.id && /^[a-zA-Z][\w-]*$/.test(cur.id)) {
+        seg = `#${cur.id}`;
+        parts.unshift(seg);
+        break;
+      }
+      const clsList = Array.from(cur.classList || []).filter(
+        (c) => c.length >= 2 && c.length <= 40 && !/^mbd-/.test(c) && !/active|hover|focus|show|hide/.test(c)
+      );
+      if (clsList.length) {
+        seg += '.' + clsList.slice(0, 2).map((c) => CSS.escape(c)).join('.');
+      } else if (cur.parentElement) {
+        const siblings = Array.from(cur.parentElement.children).filter(
+          (s) => s.tagName === cur.tagName
+        );
+        if (siblings.length > 1) {
+          seg += `:nth-of-type(${siblings.indexOf(cur) + 1})`;
+        }
+      }
+      parts.unshift(seg);
+      const candidate = parts.join(' > ');
+      try {
+        if (document.querySelectorAll(candidate).length === 1) return candidate;
+      } catch {
+        // continue walking up
+      }
+      cur = cur.parentElement;
+      depth++;
+    }
+    return parts.join(' > ');
+  }
+
+  function findChatContainerCandidate(excludeRoot) {
+    const keywordRe = /chat|comment|danmu|danmaku|barrage|msg|message|interact|bullet|discuss|live-room/i;
+    const nodes = document.querySelectorAll('div, ul, section');
+    let best = null;
+    let bestScore = 0;
+
+    for (const el of nodes) {
+      if (el.closest('#mbd-root') || (excludeRoot && excludeRoot.contains(el))) continue;
+      const rect = el.getBoundingClientRect();
+      if (rect.width < 120 || rect.height < 120 || rect.width > window.innerWidth * 0.65) continue;
+
+      const attr = `${el.id || ''} ${typeof el.className === 'string' ? el.className : ''}`;
+      let score = 0;
+      if (keywordRe.test(attr)) score += 30;
+
+      const cs = getComputedStyle(el);
+      if (cs.overflowY === 'auto' || cs.overflowY === 'scroll') score += 25;
+
+      const childCount = el.children.length;
+      if (childCount >= 3 && childCount <= 400) {
+        score += Math.min(25, childCount * 2);
+      }
+
+      // Prefer containers with short chat-like text lines
+      const sampleText = (el.innerText || '').trim();
+      if (sampleText.length >= 8 && sampleText.length <= 20000) score += 10;
+
+      // Prefer right-side panel on desktop
+      if (rect.left >= window.innerWidth * 0.45) score += 10;
+
+      if (score > bestScore && score >= 50) {
+        bestScore = score;
+        best = el;
+      }
+    }
+    return best;
+  }
+
+  function normalizeMiguChatText(node) {
+    if (!node) return '';
+    let text = '';
+    if (node.nodeType === Node.ELEMENT_NODE) {
+      const candidates = node.querySelectorAll(
+        '[class*="content"], [class*="msg"], [class*="message"], [class*="word"], [class*="danmu"], [class*="comment"]'
+      );
+      let picked = null;
+      for (const el of candidates) {
+        const cls = typeof el.className === 'string' ? el.className : '';
+        if (/name|nick|user|avatar|level|badge|icon|time|tag/i.test(cls)) continue;
+        const t = (el.innerText || '').trim();
+        if (t && t.length <= 120) {
+          picked = t;
+        }
+      }
+      text = picked || node.innerText || '';
+    } else if (node.nodeType === Node.TEXT_NODE) {
+      text = node.textContent || '';
+    }
+    text = text.replace(/\s+/g, ' ').trim();
+    if (!text || text.length > 120) return '';
+    if (/^\d{1,2}:\d{2}(:\d{2})?$/.test(text)) return '';
+    // Strip leading "nickname:" if full row text was grabbed
+    const colonIdx = text.search(/[:：]\s*/);
+    if (colonIdx > 0 && colonIdx <= 18 && text.length - colonIdx > 2) {
+      const after = text.slice(colonIdx + 1).trim();
+      if (after) text = after;
+    }
+    if (!text || /^\d{1,2}:\d{2}(:\d{2})?$/.test(text)) return '';
+    return text;
+  }
+
+  class MiguChatObserver {
+    constructor({ onDanmaku, onStatus, getExcludeRoot }) {
+      this.onDanmaku = onDanmaku;
+      this.onStatus = onStatus;
+      this.getExcludeRoot = getExcludeRoot;
+      this.observer = null;
+      this.targetEl = null;
+      this.scanTimer = null;
+      this.recentMap = new Map();
+      this.msgCount = 0;
+      this.enabled = false;
+      this.picking = false;
+      this._pickerCleanup = null;
+    }
+
+    start() {
+      this.enabled = true;
+      this._tryAttach();
+      clearInterval(this.scanTimer);
+      this.scanTimer = setInterval(() => {
+        if (!this.enabled) return;
+        if (!this.targetEl || !document.contains(this.targetEl)) {
+          this._tryAttach();
+        }
+      }, 2500);
+    }
+
+    stop() {
+      this.enabled = false;
+      clearInterval(this.scanTimer);
+      this.scanTimer = null;
+      this._detach();
+      this.onStatus('idle', '已关闭');
+    }
+
+    _detach() {
+      if (this.observer) {
+        this.observer.disconnect();
+        this.observer = null;
+      }
+      this.targetEl = null;
+    }
+
+    _tryAttach() {
+      if (!this.enabled) return;
+      let el = null;
+      if (config.miguChatSelector) {
+        try {
+          el = document.querySelector(config.miguChatSelector);
+        } catch {
+          el = null;
+        }
+      }
+      if (!el) {
+        el = findChatContainerCandidate(this.getExcludeRoot());
+      }
+      if (!el) {
+        this.onStatus('waiting', '未自动检测到聊天室，可点下方按钮手动点选');
+        return;
+      }
+      if (el === this.targetEl) return;
+      this._attachTo(el, Boolean(config.miguChatSelector));
+    }
+
+    _attachTo(el, isManual) {
+      this._detach();
+      this.targetEl = el;
+      this.observer = new MutationObserver((mutations) => {
+        if (!this.enabled) return;
+        for (const m of mutations) {
+          for (const node of m.addedNodes) {
+            this._handleAddedNode(node);
+          }
+        }
+      });
+      this.observer.observe(el, { childList: true, subtree: true });
+      this.onStatus('connected', isManual ? '已绑定（手动点选）' : '已自动绑定聊天室');
+    }
+
+    _handleAddedNode(node) {
+      if (!node || (node.nodeType !== Node.ELEMENT_NODE && node.nodeType !== Node.TEXT_NODE)) return;
+      // Avoid handling tiny nested text fragments if parent element was already handled
+      const text = normalizeMiguChatText(node);
+      if (!text) return;
+      if (config.miguFilterNoise && MIGU_NOISE_RE.test(text)) return;
+
+      const now = Date.now();
+      const last = this.recentMap.get(text);
+      if (last && now - last < 4000) return;
+      this.recentMap.set(text, now);
+      if (this.recentMap.size > 120) {
+        for (const [k, ts] of this.recentMap) {
+          if (now - ts > 6000) this.recentMap.delete(k);
+        }
+      }
+
+      this.msgCount++;
+      this.onDanmaku({ text, color: '#ffffff', source: 'migu' });
+    }
+
+    startPicker(onDone) {
+      if (this.picking) return;
+      this.picking = true;
+
+      const banner = document.createElement('div');
+      banner.id = 'mbd-picker-banner';
+      banner.textContent = '🎯 请点击咪咕聊天室的消息列表区域（按 ESC 取消）';
+      document.body.appendChild(banner);
+
+      let hovered = null;
+      const clearHover = () => {
+        if (hovered) {
+          hovered.classList.remove('mbd-picker-highlight');
+          hovered = null;
+        }
+      };
+
+      const cleanup = () => {
+        this.picking = false;
+        clearHover();
+        banner.remove();
+        document.removeEventListener('mousemove', onMove, true);
+        document.removeEventListener('click', onClick, true);
+        document.removeEventListener('keydown', onKey, true);
+        this._pickerCleanup = null;
+      };
+
+      const onMove = (e) => {
+        const target = e.target;
+        if (!target || target.closest('#mbd-root') || target === banner) return;
+        if (hovered !== target) {
+          clearHover();
+          hovered = target;
+          hovered.classList.add('mbd-picker-highlight');
+        }
+      };
+
+      const onClick = (e) => {
+        const target = e.target;
+        if (!target || target.closest('#mbd-root') || target === banner) return;
+        e.preventDefault();
+        e.stopPropagation();
+
+        // If user clicked a single message row, walk up to its scrollable/list container
+        let container = target;
+        let cur = target;
+        for (let i = 0; i < 4 && cur && cur !== document.body; i++) {
+          const cs = getComputedStyle(cur);
+          if (
+            (cs.overflowY === 'auto' || cs.overflowY === 'scroll') &&
+            cur.children.length >= 2
+          ) {
+            container = cur;
+            break;
+          }
+          if (cur.children.length >= 4 && cur.getBoundingClientRect().height >= 140) {
+            container = cur;
+            break;
+          }
+          cur = cur.parentElement;
+        }
+
+        const selector = buildCssSelector(container);
+        config.miguChatSelector = selector;
+        config.miguEnabled = true;
+        saveConfig(config);
+        cleanup();
+        this.enabled = true;
+        this._attachTo(container, true);
+        if (onDone) onDone(selector);
+      };
+
+      const onKey = (e) => {
+        if (e.key === 'Escape') {
+          cleanup();
+          if (onDone) onDone(null);
+        }
+      };
+
+      document.addEventListener('mousemove', onMove, true);
+      document.addEventListener('click', onClick, true);
+      document.addEventListener('keydown', onKey, true);
+      this._pickerCleanup = cleanup;
+    }
+
+    cancelPicker() {
+      if (this._pickerCleanup) this._pickerCleanup();
+    }
+  }
+
+  /* =========================================================================
+   * 6. High-Performance Multi-Track Danmaku Renderer + Anti-Spoiler Queue
+   * ========================================================================= */
+  class DanmakuEngine {
+    constructor() {
+      this.stage = document.createElement('div');
+      this.stage.id = 'mbd-stage';
+      this.tracks = [];
+      this.activeNodes = new Set();
+      this.delayedTimers = new Set();
+      this.stageWidth = 960;
+      this.stageHeight = 540;
+      this.resizeObserver = null;
+
+      if (typeof ResizeObserver !== 'undefined') {
+        this.resizeObserver = new ResizeObserver((entries) => {
+          for (const entry of entries) {
+            const cr = entry.contentRect;
+            if (cr.width > 0 && cr.height > 0) {
+              this.stageWidth = cr.width;
+              this.stageHeight = cr.height;
+              this._syncTracks();
+            }
+          }
+        });
+        this.resizeObserver.observe(this.stage);
+      }
+    }
+
+    mountTo(container) {
+      if (!container || container === this.stage.parentElement) return;
+      container.appendChild(this.stage);
+      const rect = container.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        this.stageWidth = rect.width;
+        this.stageHeight = rect.height;
+      }
+      this._syncTracks();
+    }
+
+    _syncTracks() {
+      const lineHeight = Math.round(config.fontSize * 1.38);
+      const usableHeight = Math.max(lineHeight, Math.floor(this.stageHeight * config.areaRatio));
+      const count = Math.max(1, Math.floor(usableHeight / lineHeight));
+      while (this.tracks.length < count) {
+        this.tracks.push({ launchTime: 0, width: 0, velocity: 1 });
+      }
+      if (this.tracks.length > count) {
+        this.tracks.length = count;
+      }
+    }
+
+    enqueue(item) {
+      if (!config.enabled) return;
+      const delayMs =
+        item.source === 'bili' && !item.immediate ? Math.max(0, Math.round(config.biliDelaySec * 1000)) : 0;
+
+      if (delayMs > 0) {
+        const timer = setTimeout(() => {
+          this.delayedTimers.delete(timer);
+          this._renderNow(item);
+        }, delayMs);
+        this.delayedTimers.add(timer);
+      } else {
+        this._renderNow(item);
+      }
+    }
+
+    getBufferedCount() {
+      return this.delayedTimers.size;
+    }
+
+    clearBuffer() {
+      for (const t of this.delayedTimers) clearTimeout(t);
+      this.delayedTimers.clear();
+    }
+
+    clearScreen() {
+      for (const el of this.activeNodes) {
+        el.remove();
+      }
+      this.activeNodes.clear();
+      for (const tr of this.tracks) {
+        tr.launchTime = 0;
+        tr.width = 0;
+      }
+    }
+
+    _pickTrack(itemWidth, durationSec) {
+      this._syncTracks();
+      const now = performance.now() / 1000;
+      const W = Math.max(300, this.stageWidth);
+      const gap = 28;
+      const vNew = (W + itemWidth) / durationSec;
+
+      let bestIdx = 0;
+      let bestWait = Infinity;
+
+      for (let i = 0; i < this.tracks.length; i++) {
+        const tr = this.tracks[i];
+        if (!tr.launchTime) {
+          return i;
+        }
+        const tEntryClear = tr.launchTime + (tr.width + gap) / tr.velocity;
+        const tCatchupClear = tr.launchTime + durationSec - (W - gap) / vNew;
+        const readyAt = Math.max(tEntryClear, tCatchupClear);
+        if (now >= readyAt) {
+          return i;
+        }
+        const wait = readyAt - now;
+        if (wait < bestWait) {
+          bestWait = wait;
+          bestIdx = i;
+        }
+      }
+      return bestIdx;
+    }
+
+    _renderNow(item) {
+      if (!config.enabled || document.hidden || !this.stage.isConnected) return;
+      if (this.activeNodes.size >= config.maxOnScreen) return;
+
+      const el = document.createElement('span');
+      el.className = 'mbd-item';
+      el.style.fontSize = `${config.fontSize}px`;
+      el.style.opacity = String(config.opacity);
+      el.style.color = config.keepColor && item.color ? item.color : '#ffffff';
+
+      if (config.showSourceTag && item.source) {
+        const tag = document.createElement('span');
+        tag.className = `mbd-src-tag mbd-src-${item.source}`;
+        tag.textContent = item.source === 'bili' ? 'B' : '咪';
+        el.appendChild(tag);
+      }
+      el.appendChild(document.createTextNode(item.text));
+
+      // Place offscreen first to measure exact pixel width
+      el.style.transform = `translate3d(${this.stageWidth + 20}px, 0, 0)`;
+      this.stage.appendChild(el);
+      const itemWidth = el.offsetWidth || item.text.length * config.fontSize;
+
+      const durationSec = Math.max(3, Number(config.durationSec) || 9);
+      const trackIdx = this._pickTrack(itemWidth, durationSec);
+      const lineHeight = Math.round(config.fontSize * 1.38);
+      el.style.top = `${8 + trackIdx * lineHeight}px`;
+
+      const W = Math.max(300, this.stageWidth);
+      const now = performance.now() / 1000;
+      this.tracks[trackIdx] = {
+        launchTime: now,
+        width: itemWidth,
+        velocity: (W + itemWidth) / durationSec,
+      };
+
+      this.activeNodes.add(el);
+      const cleanup = () => {
+        this.activeNodes.delete(el);
+        el.remove();
+      };
+
+      if (typeof el.animate === 'function') {
+        const anim = el.animate(
+          [
+            { transform: `translate3d(${W + 12}px, 0, 0)` },
+            { transform: `translate3d(${-itemWidth - 24}px, 0, 0)` },
+          ],
+          {
+            duration: durationSec * 1000,
+            easing: 'linear',
+            fill: 'forwards',
+          }
+        );
+        anim.onfinish = cleanup;
+        anim.oncancel = cleanup;
+      } else {
+        // Fallback for older WebViews without Web Animations API
+        el.style.transition = `transform ${durationSec}s linear`;
+        requestAnimationFrame(() => {
+          el.style.transform = `translate3d(${-itemWidth - 24}px, 0, 0)`;
+        });
+        setTimeout(cleanup, durationSec * 1000 + 150);
+      }
+    }
+  }
+
+  /* =========================================================================
+   * 7. Player Wrapper & Cross-Browser Fullscreen Controller
+   * ========================================================================= */
+  function findPrimaryVideo() {
+    const videos = Array.from(document.querySelectorAll('video'));
+    let best = null;
+    let bestArea = 0;
+    for (const v of videos) {
+      const r = v.getBoundingClientRect();
+      const area = r.width * r.height;
+      if (area > bestArea && r.width >= 180 && r.height >= 100) {
+        bestArea = area;
+        best = v;
+      }
+    }
+    return best;
+  }
+
+  function findPlayerWrapper(video) {
+    if (!video) return null;
+    const vRect = video.getBoundingClientRect();
+    let best = video.parentElement;
+    let cur = video.parentElement;
+    for (let i = 0; i < 6 && cur && cur !== document.body && cur !== document.documentElement; i++) {
+      const r = cur.getBoundingClientRect();
+      if (
+        r.width >= vRect.width * 0.95 &&
+        r.height >= vRect.height * 0.95 &&
+        r.width <= vRect.width * 1.25 + 32 &&
+        r.height <= vRect.height * 1.25 + 80
+      ) {
+        best = cur;
+      }
+      cur = cur.parentElement;
+    }
+    return best;
+  }
+
+  function getFullscreenElement() {
+    return document.fullscreenElement || document.webkitFullscreenElement || null;
+  }
+
+  /* =========================================================================
+   * 8. Styles & Control UI
+   * ========================================================================= */
+  function injectStyles() {
+    if (document.getElementById('mbd-styles')) return;
+    const style = document.createElement('style');
+    style.id = 'mbd-styles';
+    style.textContent = `
+      .mbd-wrapper-anchor {
+        position: relative !important;
+      }
+      .mbd-wrapper-anchor:fullscreen,
+      .mbd-wrapper-anchor:-webkit-full-screen {
+        width: 100vw !important;
+        height: 100vh !important;
+        max-width: none !important;
+        max-height: none !important;
+        background: #000 !important;
+        display: flex !important;
+        align-items: center !important;
+        justify-content: center !important;
+      }
+      .mbd-wrapper-anchor:fullscreen .mbd-video-chain,
+      .mbd-wrapper-anchor:-webkit-full-screen .mbd-video-chain,
+      .mbd-web-full .mbd-video-chain {
+        width: 100% !important;
+        height: 100% !important;
+        max-width: none !important;
+        max-height: none !important;
+      }
+      .mbd-wrapper-anchor:fullscreen video,
+      .mbd-wrapper-anchor:-webkit-full-screen video,
+      .mbd-web-full video {
+        width: 100% !important;
+        height: 100% !important;
+        max-width: 100% !important;
+        max-height: 100% !important;
+        object-fit: contain !important;
+      }
+      .mbd-web-full {
+        position: fixed !important;
+        inset: 0 !important;
+        width: 100vw !important;
+        height: 100dvh !important;
+        max-width: none !important;
+        max-height: none !important;
+        z-index: 2147483640 !important;
+        background: #000 !important;
+        margin: 0 !important;
+        padding: 0 !important;
+      }
+      #mbd-stage {
+        position: absolute;
+        inset: 0;
+        overflow: hidden;
+        pointer-events: none;
+        z-index: 2147483644;
+        contain: layout style;
+      }
+      .mbd-item {
+        position: absolute;
+        left: 0;
+        top: 0;
+        white-space: nowrap;
+        font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+        font-weight: 700;
+        line-height: 1.25;
+        letter-spacing: 0.2px;
+        text-shadow:
+          1px 1px 2px rgba(0, 0, 0, 0.92),
+          -1px -1px 2px rgba(0, 0, 0, 0.85),
+          0 0 6px rgba(0, 0, 0, 0.75);
+        will-change: transform;
+        user-select: none;
+        pointer-events: none;
+      }
+      .mbd-src-tag {
+        display: inline-block;
+        font-size: 0.65em;
+        padding: 1px 4px;
+        margin-right: 5px;
+        border-radius: 4px;
+        vertical-align: 0.1em;
+        font-weight: 700;
+        text-shadow: none;
+      }
+      .mbd-src-bili {
+        background: rgba(251, 114, 153, 0.9);
+        color: #fff;
+      }
+      .mbd-src-migu {
+        background: rgba(14, 165, 233, 0.9);
+        color: #fff;
+      }
+      #mbd-root {
+        position: absolute;
+        top: 12px;
+        right: 12px;
+        z-index: 2147483646;
+        font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+        font-size: 13px;
+        color: #f1f5f9;
+        line-height: 1.45;
+      }
+      #mbd-root * {
+        box-sizing: border-box;
+      }
+      #mbd-toolbar {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        padding: 4px 6px;
+        border-radius: 999px;
+        background: rgba(15, 23, 42, 0.78);
+        backdrop-filter: blur(10px);
+        -webkit-backdrop-filter: blur(10px);
+        border: 1px solid rgba(148, 163, 184, 0.28);
+        box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
+        transition: opacity 0.25s ease;
+      }
+      #mbd-root.mbd-idle #mbd-toolbar {
+        opacity: 0.22;
+      }
+      #mbd-root:hover #mbd-toolbar,
+      #mbd-root.mbd-open #mbd-toolbar {
+        opacity: 1;
+      }
+      .mbd-pill-btn {
+        appearance: none;
+        border: none;
+        background: transparent;
+        color: #f8fafc;
+        font-size: 12px;
+        font-weight: 600;
+        padding: 4px 9px;
+        border-radius: 999px;
+        cursor: pointer;
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        white-space: nowrap;
+        transition: background 0.15s ease;
+      }
+      .mbd-pill-btn:hover {
+        background: rgba(255, 255, 255, 0.14);
+      }
+      .mbd-dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        background: #94a3b8;
+        display: inline-block;
+      }
+      .mbd-dot.connected { background: #22c55e; box-shadow: 0 0 6px #22c55e; }
+      .mbd-dot.connecting, .mbd-dot.reconnecting { background: #f59e0b; }
+      .mbd-dot.error { background: #ef4444; }
+      #mbd-panel {
+        display: none;
+        margin-top: 8px;
+        width: 316px;
+        max-width: calc(100vw - 24px);
+        max-height: min(76vh, 560px);
+        overflow-y: auto;
+        padding: 12px 14px;
+        border-radius: 12px;
+        background: rgba(15, 23, 42, 0.92);
+        backdrop-filter: blur(14px);
+        -webkit-backdrop-filter: blur(14px);
+        border: 1px solid rgba(148, 163, 184, 0.26);
+        box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
+      }
+      #mbd-root.mbd-open #mbd-panel {
+        display: block;
+      }
+      .mbd-sec {
+        padding-bottom: 10px;
+        margin-bottom: 10px;
+        border-bottom: 1px solid rgba(148, 163, 184, 0.16);
+      }
+      .mbd-sec:last-child {
+        border-bottom: none;
+        margin-bottom: 0;
+        padding-bottom: 0;
+      }
+      .mbd-sec-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        font-weight: 700;
+        font-size: 13px;
+        margin-bottom: 8px;
+        color: #e2e8f0;
+      }
+      .mbd-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        margin-bottom: 7px;
+      }
+      .mbd-row:last-child {
+        margin-bottom: 0;
+      }
+      .mbd-input {
+        flex: 1;
+        min-width: 0;
+        padding: 6px 9px;
+        border-radius: 7px;
+        border: 1px solid rgba(148, 163, 184, 0.35);
+        background: rgba(30, 41, 59, 0.9);
+        color: #fff;
+        font-size: 12px;
+        outline: none;
+      }
+      .mbd-input:focus {
+        border-color: #38bdf8;
+      }
+      .mbd-btn {
+        appearance: none;
+        border: 1px solid rgba(148, 163, 184, 0.3);
+        background: rgba(51, 65, 85, 0.85);
+        color: #f8fafc;
+        font-size: 12px;
+        font-weight: 600;
+        padding: 5px 10px;
+        border-radius: 7px;
+        cursor: pointer;
+        white-space: nowrap;
+      }
+      .mbd-btn:hover {
+        background: rgba(71, 85, 105, 0.95);
+      }
+      .mbd-btn-primary {
+        background: #0284c7;
+        border-color: #0284c7;
+      }
+      .mbd-btn-primary:hover {
+        background: #0369a1;
+      }
+      .mbd-btn-danger {
+        background: rgba(220, 38, 38, 0.85);
+        border-color: rgba(220, 38, 38, 0.9);
+      }
+      .mbd-status {
+        font-size: 11px;
+        color: #94a3b8;
+        word-break: break-all;
+      }
+      .mbd-range {
+        width: 130px;
+        accent-color: #38bdf8;
+      }
+      .mbd-val {
+        min-width: 40px;
+        text-align: right;
+        font-variant-numeric: tabular-nums;
+        color: #cbd5e1;
+        font-size: 12px;
+      }
+      .mbd-check {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        cursor: pointer;
+        font-size: 12px;
+        color: #cbd5e1;
+      }
+      .mbd-toast {
+        position: fixed;
+        bottom: 28px;
+        left: 50%;
+        transform: translateX(-50%);
+        z-index: 2147483647;
+        background: rgba(15, 23, 42, 0.92);
+        color: #f8fafc;
+        padding: 8px 14px;
+        border-radius: 8px;
+        border: 1px solid rgba(148, 163, 184, 0.3);
+        font-size: 13px;
+        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+        pointer-events: none;
+      }
+      #mbd-picker-banner {
+        position: fixed;
+        top: 14px;
+        left: 50%;
+        transform: translateX(-50%);
+        z-index: 2147483647;
+        background: #0284c7;
+        color: #fff;
+        padding: 9px 16px;
+        border-radius: 999px;
+        font-size: 13px;
+        font-weight: 700;
+        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+      }
+      .mbd-picker-highlight {
+        outline: 2px dashed #38bdf8 !important;
+        outline-offset: -2px !important;
+        background-color: rgba(56, 189, 248, 0.14) !important;
+      }
+    `;
+    document.head.appendChild(style);
+  }
+
+  function showToast(text, durationMs = 2600) {
+    const el = document.createElement('div');
+    el.className = 'mbd-toast';
+    el.textContent = text;
+    document.body.appendChild(el);
+    setTimeout(() => el.remove(), durationMs);
+  }
+
+  /* =========================================================================
+   * 9. Main Application Controller
+   * ========================================================================= */
+  class App {
+    constructor() {
+      this.video = null;
+      this.wrapper = null;
+      this.webFullscreen = false;
+      this.idleTimer = null;
+
+      this.engine = new DanmakuEngine();
+      this.biliClient = new BiliLiveClient({
+        onDanmaku: (item) => {
+          if (config.biliEnabled) this.engine.enqueue(item);
+          this._updateStats();
+        },
+        onStatus: (state, msg) => this._updateBiliStatus(state, msg),
+      });
+      this.miguObserver = new MiguChatObserver({
+        onDanmaku: (item) => {
+          if (config.miguEnabled) this.engine.enqueue(item);
+          this._updateStats();
+        },
+        onStatus: (state, msg) => this._updateMiguStatus(state, msg),
+        getExcludeRoot: () => this.wrapper,
+      });
+
+      this.root = null;
+      this.els = {};
+    }
+
+    init() {
+      injectStyles();
+      this._buildUI();
+      this._bindGlobalEvents();
+      this._watchVideo();
+
+      if (config.miguEnabled) this.miguObserver.start();
+      if (config.biliEnabled && config.biliRoomInput) {
+        this.biliClient.connect(config.biliRoomInput);
+      }
+    }
+
+    _buildUI() {
+      const root = document.createElement('div');
+      root.id = 'mbd-root';
+      root.innerHTML = `
+        <div id="mbd-toolbar">
+          <button class="mbd-pill-btn" id="mbd-toggle-panel" title="打开/收起弹幕控制面板 (Alt+M)">
+            <span class="mbd-dot" id="mbd-dot"></span>
+            <span>弹幕</span>
+          </button>
+          <button class="mbd-pill-btn" id="mbd-btn-fs" title="带滚动弹幕真全屏 (Alt+F)">⛶ 弹幕全屏</button>
+        </div>
+        <div id="mbd-panel">
+          <div class="mbd-sec">
+            <div class="mbd-sec-head">
+              <span>B 站直播间弹幕</span>
+              <label class="mbd-check">
+                <input type="checkbox" id="mbd-bili-en" /> 启用
+              </label>
+            </div>
+            <div class="mbd-row">
+              <input class="mbd-input" id="mbd-room-input" placeholder="输入 B 站房间号或直播间链接" />
+              <button class="mbd-btn mbd-btn-primary" id="mbd-bili-conn">连接</button>
+            </div>
+            <div class="mbd-status" id="mbd-bili-status">未连接（直接输房间号，无需打开 B 站页面）</div>
+          </div>
+
+          <div class="mbd-sec">
+            <div class="mbd-sec-head">
+              <span>咪咕聊天室 → 滚动弹幕</span>
+              <label class="mbd-check">
+                <input type="checkbox" id="mbd-migu-en" /> 启用
+              </label>
+            </div>
+            <div class="mbd-row">
+              <button class="mbd-btn" id="mbd-pick-chat">🎯 点选聊天室</button>
+              <label class="mbd-check">
+                <input type="checkbox" id="mbd-migu-noise" /> 过滤进场/送礼
+              </label>
+            </div>
+            <div class="mbd-status" id="mbd-migu-status">等待检测聊天室...</div>
+          </div>
+
+          <div class="mbd-sec">
+            <div class="mbd-sec-head">
+              <span>防剧透与样式</span>
+              <label class="mbd-check">
+                <input type="checkbox" id="mbd-master-en" /> 总开关
+              </label>
+            </div>
+            <div class="mbd-row">
+              <span>B站延迟(防剧透)</span>
+              <input class="mbd-range" id="mbd-delay" type="range" min="0" max="30" step="0.5" />
+              <span class="mbd-val" id="mbd-delay-val"></span>
+            </div>
+            <div class="mbd-row">
+              <span>字号</span>
+              <input class="mbd-range" id="mbd-size" type="range" min="16" max="40" step="1" />
+              <span class="mbd-val" id="mbd-size-val"></span>
+            </div>
+            <div class="mbd-row">
+              <span>透明度</span>
+              <input class="mbd-range" id="mbd-opacity" type="range" min="0.3" max="1" step="0.05" />
+              <span class="mbd-val" id="mbd-opacity-val"></span>
+            </div>
+            <div class="mbd-row">
+              <span>滚动耗时</span>
+              <input class="mbd-range" id="mbd-dur" type="range" min="5" max="16" step="0.5" />
+              <span class="mbd-val" id="mbd-dur-val"></span>
+            </div>
+            <div class="mbd-row">
+              <span>顶部显示区域</span>
+              <input class="mbd-range" id="mbd-area" type="range" min="0.2" max="1" step="0.05" />
+              <span class="mbd-val" id="mbd-area-val"></span>
+            </div>
+            <div class="mbd-row">
+              <span>同屏上限</span>
+              <input class="mbd-range" id="mbd-max" type="range" min="15" max="100" step="5" />
+              <span class="mbd-val" id="mbd-max-val"></span>
+            </div>
+            <div class="mbd-row">
+              <label class="mbd-check"><input type="checkbox" id="mbd-color" /> 保留彩色</label>
+              <label class="mbd-check"><input type="checkbox" id="mbd-srctag" /> 显示来源标</label>
+            </div>
+          </div>
+
+          <div class="mbd-sec">
+            <div class="mbd-row">
+              <button class="mbd-btn" id="mbd-btn-webfs">网页铺满 (Alt+W)</button>
+              <button class="mbd-btn" id="mbd-btn-test">测试弹幕</button>
+              <button class="mbd-btn" id="mbd-btn-clear">清屏</button>
+            </div>
+            <div class="mbd-status" id="mbd-stats">已接收：B站 0 ｜ 咪咕 0 ｜ 缓冲中 0</div>
+          </div>
+        </div>
+      `;
+
+      this.root = root;
+      const q = (id) => root.querySelector(`#${id}`);
+      this.els = {
+        dot: q('mbd-dot'),
+        togglePanel: q('mbd-toggle-panel'),
+        btnFs: q('mbd-btn-fs'),
+        biliEn: q('mbd-bili-en'),
+        roomInput: q('mbd-room-input'),
+        biliConn: q('mbd-bili-conn'),
+        biliStatus: q('mbd-bili-status'),
+        miguEn: q('mbd-migu-en'),
+        pickChat: q('mbd-pick-chat'),
+        miguNoise: q('mbd-migu-noise'),
+        miguStatus: q('mbd-migu-status'),
+        masterEn: q('mbd-master-en'),
+        delay: q('mbd-delay'),
+        delayVal: q('mbd-delay-val'),
+        size: q('mbd-size'),
+        sizeVal: q('mbd-size-val'),
+        opacity: q('mbd-opacity'),
+        opacityVal: q('mbd-opacity-val'),
+        dur: q('mbd-dur'),
+        durVal: q('mbd-dur-val'),
+        area: q('mbd-area'),
+        areaVal: q('mbd-area-val'),
+        max: q('mbd-max'),
+        maxVal: q('mbd-max-val'),
+        color: q('mbd-color'),
+        srcTag: q('mbd-srctag'),
+        btnWebFs: q('mbd-btn-webfs'),
+        btnTest: q('mbd-btn-test'),
+        btnClear: q('mbd-btn-clear'),
+        stats: q('mbd-stats'),
+      };
+
+      this._syncUIFromConfig();
+      this._bindUIEvents();
+      this._resetIdleTimer();
+    }
+
+    _syncUIFromConfig() {
+      const e = this.els;
+      e.masterEn.checked = config.enabled;
+      e.biliEn.checked = config.biliEnabled;
+      e.roomInput.value = config.biliRoomInput;
+      e.miguEn.checked = config.miguEnabled;
+      e.miguNoise.checked = config.miguFilterNoise;
+      e.delay.value = String(config.biliDelaySec);
+      e.delayVal.textContent = `${config.biliDelaySec}s`;
+      e.size.value = String(config.fontSize);
+      e.sizeVal.textContent = `${config.fontSize}px`;
+      e.opacity.value = String(config.opacity);
+      e.opacityVal.textContent = `${Math.round(config.opacity * 100)}%`;
+      e.dur.value = String(config.durationSec);
+      e.durVal.textContent = `${config.durationSec}s`;
+      e.area.value = String(config.areaRatio);
+      e.areaVal.textContent = `${Math.round(config.areaRatio * 100)}%`;
+      e.max.value = String(config.maxOnScreen);
+      e.maxVal.textContent = `${config.maxOnScreen}条`;
+      e.color.checked = config.keepColor;
+      e.srcTag.checked = config.showSourceTag;
+    }
+
+    _bindUIEvents() {
+      const e = this.els;
+
+      // Prevent clicks inside our control UI from toggling Migu video play/pause
+      this.root.addEventListener('click', (ev) => ev.stopPropagation());
+      this.root.addEventListener('dblclick', (ev) => ev.stopPropagation());
+
+      e.togglePanel.addEventListener('click', () => {
+        this.root.classList.toggle('mbd-open');
+        this._resetIdleTimer();
+      });
+
+      e.btnFs.addEventListener('click', () => this.toggleFullscreen());
+      e.btnWebFs.addEventListener('click', () => this.toggleWebFullscreen());
+
+      e.biliConn.addEventListener('click', () => {
+        if (this.biliClient.running) {
+          this.biliClient.disconnect();
+          e.biliConn.textContent = '连接';
+          e.biliConn.className = 'mbd-btn mbd-btn-primary';
+        } else {
+          config.biliRoomInput = e.roomInput.value.trim();
+          config.biliEnabled = true;
+          e.biliEn.checked = true;
+          saveConfig(config);
+          this.biliClient.connect(config.biliRoomInput);
+        }
+      });
+
+      e.roomInput.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter') {
+          ev.preventDefault();
+          config.biliRoomInput = e.roomInput.value.trim();
+          config.biliEnabled = true;
+          e.biliEn.checked = true;
+          saveConfig(config);
+          this.biliClient.connect(config.biliRoomInput);
+        }
+      });
+
+      e.biliEn.addEventListener('change', () => {
+        config.biliEnabled = e.biliEn.checked;
+        saveConfig(config);
+        if (!config.biliEnabled) {
+          this.engine.clearBuffer();
+        } else if (!this.biliClient.running && config.biliRoomInput) {
+          this.biliClient.connect(config.biliRoomInput);
+        }
+      });
+
+      e.miguEn.addEventListener('change', () => {
+        config.miguEnabled = e.miguEn.checked;
+        saveConfig(config);
+        if (config.miguEnabled) this.miguObserver.start();
+        else this.miguObserver.stop();
+      });
+
+      e.miguNoise.addEventListener('change', () => {
+        config.miguFilterNoise = e.miguNoise.checked;
+        saveConfig(config);
+      });
+
+      e.pickChat.addEventListener('click', () => {
+        if (getFullscreenElement()) {
+          this.toggleFullscreen();
+        }
+        this.root.classList.remove('mbd-open');
+        this.miguObserver.startPicker((sel) => {
+          if (sel) showToast('已锁定咪咕聊天室，后续新消息将自动滚动显示');
+        });
+      });
+
+      e.masterEn.addEventListener('change', () => {
+        config.enabled = e.masterEn.checked;
+        saveConfig(config);
+        if (!config.enabled) {
+          this.engine.clearScreen();
+          this.engine.clearBuffer();
+        }
+      });
+
+      const bindRange = (inputEl, valEl, key, fmt, onChange) => {
+        inputEl.addEventListener('input', () => {
+          config[key] = Number(inputEl.value);
+          valEl.textContent = fmt(config[key]);
+          saveConfig(config);
+          if (onChange) onChange();
+        });
+      };
+
+      bindRange(e.delay, e.delayVal, 'biliDelaySec', (v) => `${v}s`);
+      bindRange(e.size, e.sizeVal, 'fontSize', (v) => `${v}px`, () => this.engine._syncTracks());
+      bindRange(e.opacity, e.opacityVal, 'opacity', (v) => `${Math.round(v * 100)}%`);
+      bindRange(e.dur, e.durVal, 'durationSec', (v) => `${v}s`);
+      bindRange(e.area, e.areaVal, 'areaRatio', (v) => `${Math.round(v * 100)}%`, () =>
+        this.engine._syncTracks()
+      );
+      bindRange(e.max, e.maxVal, 'maxOnScreen', (v) => `${v}条`);
+
+      e.color.addEventListener('change', () => {
+        config.keepColor = e.color.checked;
+        saveConfig(config);
+      });
+
+      e.srcTag.addEventListener('change', () => {
+        config.showSourceTag = e.srcTag.checked;
+        saveConfig(config);
+      });
+
+      e.btnTest.addEventListener('click', () => {
+        this.engine.enqueue({
+          text: '⚽ 弹幕测试：球进了！！全屏从右到左丝滑滚动',
+          color: '#38bdf8',
+          source: 'bili',
+          immediate: true,
+        });
+        this.engine.enqueue({
+          text: '咪咕 × B站全屏滚动弹幕已就绪',
+          color: '#fde047',
+          source: 'migu',
+          immediate: true,
+        });
+      });
+
+      e.btnClear.addEventListener('click', () => {
+        this.engine.clearScreen();
+        this.engine.clearBuffer();
+        this._updateStats();
+      });
+    }
+
+    _bindGlobalEvents() {
+      const onFsChange = () => this._syncMountTarget();
+      document.addEventListener('fullscreenchange', onFsChange);
+      document.addEventListener('webkitfullscreenchange', onFsChange);
+
+      document.addEventListener('mousemove', () => this._resetIdleTimer(), { passive: true });
+
+      document.addEventListener('keydown', (ev) => {
+        const tag = (ev.target?.tagName || '').toUpperCase();
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || ev.target?.isContentEditable) return;
+        if (!ev.altKey || ev.ctrlKey || ev.metaKey) return;
+
+        const key = ev.key.toLowerCase();
+        if (key === 'f') {
+          ev.preventDefault();
+          this.toggleFullscreen();
+        } else if (key === 'w') {
+          ev.preventDefault();
+          this.toggleWebFullscreen();
+        } else if (key === 'd') {
+          ev.preventDefault();
+          config.enabled = !config.enabled;
+          this.els.masterEn.checked = config.enabled;
+          saveConfig(config);
+          if (!config.enabled) this.engine.clearScreen();
+          showToast(config.enabled ? '弹幕已开启' : '弹幕已隐藏');
+        } else if (key === 'm') {
+          ev.preventDefault();
+          this.root.classList.toggle('mbd-open');
+          this._resetIdleTimer();
+        }
+      });
+
+      setInterval(() => this._updateStats(), 1500);
+    }
+
+    _resetIdleTimer() {
+      if (!this.root) return;
+      this.root.classList.remove('mbd-idle');
+      clearTimeout(this.idleTimer);
+      this.idleTimer = setTimeout(() => {
+        if (!this.root.classList.contains('mbd-open')) {
+          this.root.classList.add('mbd-idle');
+        }
+      }, 3000);
+    }
+
+    _watchVideo() {
+      const markVideoChain = (video, wrapper) => {
+        document.querySelectorAll('.mbd-video-chain').forEach((el) => el.classList.remove('mbd-video-chain'));
+        let cur = video.parentElement;
+        while (cur && cur !== wrapper && cur !== document.body) {
+          cur.classList.add('mbd-video-chain');
+          cur = cur.parentElement;
+        }
+      };
+
+      const check = () => {
+        const v = findPrimaryVideo();
+        if (!v) return;
+        const wrap = findPlayerWrapper(v);
+        if (!wrap) return;
+        if (v !== this.video || wrap !== this.wrapper || !this.engine.stage.isConnected) {
+          this.video = v;
+          if (this.wrapper && this.wrapper !== wrap) {
+            this.wrapper.classList.remove('mbd-wrapper-anchor', 'mbd-web-full');
+          }
+          this.wrapper = wrap;
+          this.wrapper.classList.add('mbd-wrapper-anchor');
+          markVideoChain(v, wrap);
+          this._syncMountTarget();
+        }
+      };
+
+      check();
+      setInterval(check, 1500);
+    }
+
+    _syncMountTarget() {
+      const fsEl = getFullscreenElement();
+      if (fsEl) {
+        if (fsEl.tagName === 'VIDEO') {
+          // Bare <video> cannot contain overlay children
+          showToast('检测到原生视频全屏，建议改用右上角「弹幕全屏」(Alt+F) 保留滚动弹幕', 3600);
+          return;
+        }
+        fsEl.classList.add('mbd-wrapper-anchor');
+        this.engine.mountTo(fsEl);
+        if (this.root.parentElement !== fsEl) fsEl.appendChild(this.root);
+        this.els.btnFs.textContent = '✕ 退出全屏';
+      } else if (this.wrapper) {
+        this.engine.mountTo(this.wrapper);
+        if (this.root.parentElement !== this.wrapper) this.wrapper.appendChild(this.root);
+        this.els.btnFs.textContent = this.webFullscreen ? '✕ 退出满屏' : '⛶ 弹幕全屏';
+      }
+    }
+
+    async toggleFullscreen() {
+      if (!this.wrapper) {
+        showToast('未检测到播放中的视频画面');
+        return;
+      }
+
+      const fsEl = getFullscreenElement();
+      if (fsEl) {
+        const exitFn = document.exitFullscreen || document.webkitExitFullscreen;
+        if (exitFn) {
+          try {
+            await exitFn.call(document);
+          } catch {
+            // ignore
+          }
+        }
+        return;
+      }
+
+      if (this.webFullscreen) {
+        this.toggleWebFullscreen();
+        return;
+      }
+
+      const reqFn = this.wrapper.requestFullscreen || this.wrapper.webkitRequestFullscreen;
+      if (typeof reqFn === 'function') {
+        try {
+          const res = reqFn.call(this.wrapper);
+          if (res && typeof res.then === 'function') await res;
+          setTimeout(() => this._syncMountTarget(), 120);
+          return;
+        } catch {
+          // Fallback to CSS full viewport (e.g. iPhone Safari)
+        }
+      }
+
+      this.toggleWebFullscreen();
+    }
+
+    toggleWebFullscreen() {
+      if (!this.wrapper) {
+        showToast('未检测到播放中的视频画面');
+        return;
+      }
+      this.webFullscreen = !this.webFullscreen;
+      this.wrapper.classList.toggle('mbd-web-full', this.webFullscreen);
+      document.documentElement.style.overflow = this.webFullscreen ? 'hidden' : '';
+      this.els.btnWebFs.textContent = this.webFullscreen ? '退出网页铺满' : '网页铺满 (Alt+W)';
+      this.els.btnFs.textContent = this.webFullscreen ? '✕ 退出满屏' : '⛶ 弹幕全屏';
+      setTimeout(() => this._syncMountTarget(), 80);
+    }
+
+    _updateBiliStatus(state, msg) {
+      this.els.dot.className = `mbd-dot ${state}`;
+      this.els.biliStatus.textContent = msg;
+      if (this.biliClient.running) {
+        this.els.biliConn.textContent = '断开';
+        this.els.biliConn.className = 'mbd-btn mbd-btn-danger';
+      } else {
+        this.els.biliConn.textContent = '连接';
+        this.els.biliConn.className = 'mbd-btn mbd-btn-primary';
+      }
+    }
+
+    _updateMiguStatus(_state, msg) {
+      this.els.miguStatus.textContent = msg;
+    }
+
+    _updateStats() {
+      if (!this.els.stats) return;
+      this.els.stats.textContent =
+        `已接收：B站 ${this.biliClient.msgCount} ｜ 咪咕 ${this.miguObserver.msgCount} ｜ 缓冲中 ${this.engine.getBufferedCount()}`;
+    }
+  }
+
+  const app = new App();
+  app.init();
+})();
