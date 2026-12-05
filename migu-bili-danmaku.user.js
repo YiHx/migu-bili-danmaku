@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         咪咕 × B站全屏滚动弹幕 (Migu Bili Danmaku)
 // @namespace    https://github.com/local/migu-bili-danmaku
-// @version      1.0.1
+// @version      1.0.2
 // @description  在咪咕视频网页版全屏从右到左滚动显示 B 站任意直播间实时弹幕 + 咪咕聊天室弹幕，支持防剧透延迟与全浏览器（Safari/Chrome/Edge/Firefox/移动端）全屏接管
 // @author       migu-bili-danmaku
 // @match        https://www.miguvideo.com/*
@@ -409,9 +409,11 @@
         const token = infoRes.data.token;
         const wsUrl = `wss://${host.host}:${host.wss_port}/sub`;
 
-        // Alternate uid (real mid vs 0) if auth ever fails due to browser cookie isolation
-        const authUid = this.retryCount % 2 === 0 ? uid : 0;
-        this._openWebSocket(sid, wsUrl, token, buvid3, authUid, liveStatusText);
+        // Rotate (uid, buvid) auth combos on retries to handle browser cookie isolation gracefully
+        const mode = this.retryCount % 4;
+        const authUid = mode === 0 || mode === 1 ? uid : 0;
+        const authBuvid = mode === 0 || mode === 3 ? buvid3 : '';
+        this._openWebSocket(sid, wsUrl, token, authBuvid, authUid, liveStatusText);
       } catch (err) {
         if (sid !== this.sessionId) return;
         this._scheduleReconnect(sid, err.message || '连接失败');
@@ -510,8 +512,11 @@
     _scheduleReconnect(sid, reason) {
       if (!this.running || sid !== this.sessionId) return;
       this.retryCount++;
-      const delayMs = Math.min(30000, 3000 * Math.pow(1.6, Math.min(this.retryCount - 1, 5)));
-      this.onStatus('reconnecting', `${reason}（${Math.round(delayMs / 1000)}s 后重试）`);
+      const delayMs =
+        this.retryCount <= 2
+          ? 1500
+          : Math.min(25000, 3000 * Math.pow(1.6, Math.min(this.retryCount - 2, 5)));
+      this.onStatus('reconnecting', `${reason}（${(delayMs / 1000).toFixed(delayMs < 2000 ? 1 : 0)}s 后重试）`);
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = setTimeout(() => {
         this._startSession(sid);
@@ -566,66 +571,67 @@
     return parts.join(' > ');
   }
 
-  function findChatContainerCandidate(excludeRoot) {
-    const keywordRe = /chat|comment|danmu|danmaku|barrage|msg|message|interact|bullet|discuss|live-room/i;
-    const nodes = document.querySelectorAll('div, ul, section');
-    let best = null;
-    let bestScore = 0;
+  function scoreMessageListElement(el) {
+    if (!el || !el.children) return { score: 0, count: 0, colonRows: 0 };
+    const kids = Array.from(el.children).filter(
+      (c) =>
+        c.tagName !== 'STYLE' &&
+        c.tagName !== 'SCRIPT' &&
+        c.tagName !== 'INPUT' &&
+        c.tagName !== 'TEXTAREA' &&
+        c.tagName !== 'BUTTON'
+    );
+    if (kids.length < 2 || kids.length > 600) return { score: 0, count: 0, colonRows: 0 };
 
-    for (const el of nodes) {
-      if (el.closest('#mbd-root') || (excludeRoot && excludeRoot.contains(el))) continue;
-      const rect = el.getBoundingClientRect();
-      if (rect.width < 120 || rect.height < 120 || rect.width > window.innerWidth * 0.65) continue;
-
-      const attr = `${el.id || ''} ${typeof el.className === 'string' ? el.className : ''}`;
-      let score = 0;
-      if (keywordRe.test(attr)) score += 30;
-
-      const cs = getComputedStyle(el);
-      if (cs.overflowY === 'auto' || cs.overflowY === 'scroll') score += 25;
-
-      const childCount = el.children.length;
-      if (childCount >= 3 && childCount <= 400) {
-        score += Math.min(25, childCount * 2);
+    let msgRows = 0;
+    let colonRows = 0;
+    let giantRows = 0;
+    for (const row of kids) {
+      const t = (row.textContent || '').replace(/\s+/g, ' ').trim();
+      if (!t) continue;
+      if (t.length > 220) {
+        giantRows++;
+        continue;
       }
+      if (t.length >= 2) {
+        msgRows++;
+        if (/^.{1,28}[:：]\s*\S/.test(t)) {
+          colonRows++;
+        }
+      }
+    }
+    if (msgRows < 2) return { score: 0, count: 0, colonRows: 0 };
+    const score = colonRows * 6 + msgRows * 2 - giantRows * 25;
+    return { score, count: msgRows, colonRows };
+  }
 
-      // Prefer containers with short chat-like text lines
-      const sampleText = (el.innerText || '').trim();
-      if (sampleText.length >= 8 && sampleText.length <= 20000) score += 10;
+  function findBestMessageList(rootEl, excludeRoot) {
+    if (!rootEl) return null;
+    const candidates = [rootEl];
+    if (typeof rootEl.querySelectorAll === 'function') {
+      const desc = rootEl.querySelectorAll('div, ul, ol, section');
+      for (const d of desc) candidates.push(d);
+    }
 
-      // Prefer right-side panel on desktop
-      if (rect.left >= window.innerWidth * 0.45) score += 10;
-
-      if (score > bestScore && score >= 50) {
-        bestScore = score;
-        best = el;
+    let best = null;
+    for (const el of candidates) {
+      if (el.closest?.('#mbd-root')) continue;
+      if (excludeRoot && (el === excludeRoot || excludeRoot.contains?.(el))) continue;
+      const metrics = scoreMessageListElement(el);
+      if (metrics.score <= 0) continue;
+      // When scanning the whole page, require strong chat-message evidence (at least 2 colon rows or chat-like class)
+      if (rootEl === document.body) {
+        const attr = `${el.id || ''} ${typeof el.className === 'string' ? el.className : ''}`;
+        const hasChatHint = /chat|comment|danmu|danmaku|barrage|msg|message|interact|bullet|discuss/i.test(attr);
+        if (metrics.colonRows < 2 && !hasChatHint) continue;
+        const rect = el.getBoundingClientRect?.();
+        if (rect && (rect.width < 120 || rect.height < 100 || rect.width > window.innerWidth * 0.65)) continue;
+      }
+      if (!best || metrics.score > best.score) {
+        best = { el, ...metrics };
       }
     }
     return best;
-  }
-
-  function resolveChatListElement(container) {
-    if (!container) return null;
-    // Descend through single-child wrappers to find the element holding individual chat rows
-    let cur = container;
-    for (let depth = 0; depth < 5 && cur; depth++) {
-      const kids = Array.from(cur.children || []).filter(
-        (c) => c.tagName !== 'STYLE' && c.tagName !== 'SCRIPT'
-      );
-      if (kids.length >= 3) return cur;
-      if (kids.length === 1) {
-        cur = kids[0];
-        continue;
-      }
-      // If 2 children, pick the one that contains many text-bearing children
-      const richer = kids.find((k) => (k.children?.length || 0) >= 3);
-      if (richer) {
-        cur = richer;
-        continue;
-      }
-      break;
-    }
-    return cur;
   }
 
   function extractChatRowTexts(listEl) {
@@ -636,13 +642,13 @@
       for (const row of kids) {
         // Use textContent (not innerText) so messages are STILL captured while hidden in fullscreen!
         const raw = (row.textContent || '').replace(/\s+/g, ' ').trim();
-        if (raw) results.push(raw);
+        if (raw && raw.length <= 220) results.push(raw);
       }
     } else {
       const rawAll = listEl.textContent || '';
       for (const line of rawAll.split(/\n+/)) {
         const t = line.replace(/\s+/g, ' ').trim();
-        if (t) results.push(t);
+        if (t && t.length <= 220) results.push(t);
       }
     }
     return results;
@@ -662,7 +668,7 @@
         const cls = typeof el.className === 'string' ? el.className : '';
         if (/name|nick|user|avatar|level|badge|icon|time|tag/i.test(cls)) continue;
         const t = (el.textContent || '').replace(/\s+/g, ' ').trim();
-        if (t && t.length <= 120) {
+        if (t && t.length <= 140) {
           picked = t;
         }
       }
@@ -671,15 +677,15 @@
       text = nodeOrText.textContent || '';
     }
     text = text.replace(/\s+/g, ' ').trim();
-    if (!text || text.length > 140) return '';
+    if (!text || text.length > 160) return '';
     if (/^\d{1,2}:\d{2}(:\d{2})?$/.test(text)) return '';
-    // Strip leading "nickname:" prefix (e.g. "Fabrizio Romano: 前几场早点上...")
+    // Strip leading "nickname:" prefix (e.g. "Fabrizio Romano：前几场早点上...")
     const colonIdx = text.search(/[:：]\s*/);
-    if (colonIdx > 0 && colonIdx <= 24 && text.length - colonIdx > 1) {
+    if (colonIdx > 0 && colonIdx <= 28 && text.length - colonIdx > 1) {
       const after = text.slice(colonIdx + 1).trim();
       if (after) text = after;
     }
-    if (!text || text.length > 120 || /^\d{1,2}:\d{2}(:\d{2})?$/.test(text)) return '';
+    if (!text || text.length > 140 || /^\d{1,2}:\d{2}(:\d{2})?$/.test(text)) return '';
     return text;
   }
 
@@ -698,9 +704,11 @@
       this.seenRawSet = new Set();
       this.recentTextMap = new Map();
       this.msgCount = 0;
+      this.lastSample = '';
       this.enabled = false;
       this.picking = false;
       this._pickerCleanup = null;
+      this._attachMode = '自动识别';
     }
 
     start() {
@@ -709,10 +717,10 @@
       clearInterval(this.scanTimer);
       this.scanTimer = setInterval(() => {
         if (!this.enabled) return;
-        if (!this.targetEl || !document.contains(this.targetEl)) {
+        if (!this.listEl || !document.contains(this.listEl)) {
           this._tryAttach();
         }
-      }, 2500);
+      }, 2000);
     }
 
     stop() {
@@ -749,62 +757,73 @@
 
     _tryAttach() {
       if (!this.enabled) return;
-      let el = null;
+      const excludeRoot = this.getExcludeRoot();
+      let picked = null;
+      let isManual = false;
+
       if (config.miguChatSelector) {
         try {
-          el = document.querySelector(config.miguChatSelector);
+          const saved = document.querySelector(config.miguChatSelector);
+          if (saved) {
+            const inner = findBestMessageList(saved, excludeRoot);
+            if (inner && inner.score >= 8) {
+              picked = inner;
+              isManual = true;
+            }
+          }
         } catch {
-          el = null;
+          // ignore invalid saved selector and fall back to auto detection
         }
       }
-      if (!el) {
-        el = findChatContainerCandidate(this.getExcludeRoot());
+
+      if (!picked) {
+        picked = findBestMessageList(document.body, excludeRoot);
       }
-      if (!el) {
-        this.onStatus('waiting', '未自动检测到聊天室，可点下方按钮手动点选');
+
+      if (!picked) {
+        this.onStatus('waiting', '未检测到聊天室消息列表，可点「点选聊天室」绑定');
         return;
       }
-      if (el === this.targetEl) return;
-      this._attachTo(el, Boolean(config.miguChatSelector));
+      if (picked.el === this.listEl) return;
+      this._attachTo(picked.el, isManual);
     }
 
-    _attachTo(el, isManual) {
+    _attachTo(listEl, isManual) {
       this._detach();
-      this.targetEl = el;
-      this.listEl = resolveChatListElement(el);
+      this.targetEl = listEl;
+      this.listEl = listEl;
+      this._attachMode = isManual ? '手动点选' : '自动识别';
       this.seenRawQueue = [];
       this.seenRawSet.clear();
 
       // Snapshot existing messages as baseline so we only stream NEW arrivals
-      const initialRows = extractChatRowTexts(this.listEl);
+      const initialRows = extractChatRowTexts(listEl);
       for (const raw of initialRows) {
         this._rememberRaw(raw);
       }
+      const lastPreview = initialRows.length ? normalizeMiguChatText(initialRows[initialRows.length - 1]) : '';
+      this.lastSample = lastPreview;
 
       const scheduleScan = () => {
         if (!this.enabled) return;
         clearTimeout(this.debounceTimer);
-        this.debounceTimer = setTimeout(() => this._scanDiff(), 80);
+        this.debounceTimer = setTimeout(() => this._scanDiff(), 60);
       };
 
       this.observer = new MutationObserver(scheduleScan);
-      this.observer.observe(el, { childList: true, subtree: true, characterData: true });
+      this.observer.observe(listEl, { childList: true, subtree: true, characterData: true });
 
       // Periodic diff fallback catches virtualized / framework-batched updates reliably
       this.diffTimer = setInterval(() => {
         if (this.enabled) this._scanDiff();
-      }, 500);
+      }, 400);
 
-      const label = isManual ? '手动点选' : '自动绑定';
-      this.onStatus('connected', `已绑定（${label}，检测到 ${initialRows.length} 条历史，监听新消息中）`);
+      const sampleHint = lastPreview ? `｜最近：${lastPreview.slice(0, 14)}` : '';
+      this.onStatus('connected', `已绑定（${this._attachMode}，${initialRows.length}条${sampleHint}）`);
     }
 
     _scanDiff() {
-      if (!this.enabled || !this.targetEl) return;
-      // Re-resolve inner list in case Vue/React replaced child wrapper
-      if (!this.listEl || !this.targetEl.contains(this.listEl) || (this.listEl.children?.length || 0) < 2) {
-        this.listEl = resolveChatListElement(this.targetEl);
-      }
+      if (!this.enabled || !this.listEl) return;
       const rows = extractChatRowTexts(this.listEl);
       for (const raw of rows) {
         if (!this._rememberRaw(raw)) continue;
@@ -821,15 +840,17 @@
 
       const now = Date.now();
       const last = this.recentTextMap.get(text);
-      if (last && now - last < 2500) return;
+      if (last && now - last < 800) return;
       this.recentTextMap.set(text, now);
       if (this.recentTextMap.size > 150) {
         for (const [k, ts] of this.recentTextMap) {
-          if (now - ts > 5000) this.recentTextMap.delete(k);
+          if (now - ts > 4000) this.recentTextMap.delete(k);
         }
       }
 
       this.msgCount++;
+      this.lastSample = text;
+      this.onStatus('connected', `运行中（${this._attachMode}｜最新：${text.slice(0, 14)}）`);
       this.onDanmaku({ text, color: '#ffffff', source: 'migu' });
     }
 
@@ -876,33 +897,29 @@
         e.preventDefault();
         e.stopPropagation();
 
-        // If user clicked a single message row, walk up to its scrollable/list container
-        let container = target;
+        // Walk up from clicked element until we locate the actual repeating message list
+        const excludeRoot = this.getExcludeRoot();
+        let listEl = null;
         let cur = target;
-        for (let i = 0; i < 6 && cur && cur !== document.body; i++) {
-          const cs = getComputedStyle(cur);
-          const rect = cur.getBoundingClientRect();
-          if (cur.children.length >= 4 && rect.height >= 120) {
-            container = cur;
-            break;
-          }
-          if (
-            (cs.overflowY === 'auto' || cs.overflowY === 'scroll' || cs.overflowY === 'overlay') &&
-            rect.height >= 120
-          ) {
-            container = cur;
+        for (let i = 0; i < 7 && cur && cur !== document.body; i++) {
+          const found = findBestMessageList(cur, excludeRoot);
+          if (found && (found.colonRows >= 2 || found.count >= 4)) {
+            listEl = found.el;
             break;
           }
           cur = cur.parentElement;
         }
+        if (!listEl) {
+          listEl = target.parentElement || target;
+        }
 
-        const selector = buildCssSelector(container);
+        const selector = buildCssSelector(listEl);
         config.miguChatSelector = selector;
         config.miguEnabled = true;
         saveConfig(config);
         cleanup();
         this.enabled = true;
-        this._attachTo(container, true);
+        this._attachTo(listEl, true);
         if (onDone) onDone(selector);
       };
 
@@ -1521,7 +1538,7 @@
         <div id="mbd-panel">
           <div class="mbd-sec">
             <div class="mbd-sec-head">
-              <span>B 站直播间弹幕</span>
+              <span>B 站直播间弹幕 <small style="opacity:0.55;font-weight:400">v1.0.2</small></span>
               <label class="mbd-check">
                 <input type="checkbox" id="mbd-bili-en" /> 启用
               </label>
