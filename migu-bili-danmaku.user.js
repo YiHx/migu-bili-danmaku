@@ -5,6 +5,8 @@
 // @description  在咪咕视频网页版全屏从右到左滚动显示 B 站任意直播间实时弹幕 + 咪咕聊天室实时弹幕，支持防剧透延迟与全浏览器（Safari/Chrome/Edge/Firefox/移动端）全屏接管
 // @author       xuanh08
 // @license      MIT
+// @homepageURL  https://github.com/YiHx/migu-bili-danmaku
+// @supportURL   https://github.com/YiHx/migu-bili-danmaku/issues
 // @icon         https://www.miguvideo.com/favicon.ico
 // @match        https://www.miguvideo.com/*
 // @match        https://m.miguvideo.com/*
