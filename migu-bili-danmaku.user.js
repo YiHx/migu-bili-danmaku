@@ -1,9 +1,11 @@
 // ==UserScript==
 // @name         咪咕 × B站全屏滚动弹幕 (Migu Bili Danmaku)
-// @namespace    https://github.com/local/migu-bili-danmaku
-// @version      1.0.8
-// @description  在咪咕视频网页版全屏从右到左滚动显示 B 站任意直播间实时弹幕 + 咪咕聊天室弹幕，支持防剧透延迟与全浏览器（Safari/Chrome/Edge/Firefox/移动端）全屏接管
-// @author       migu-bili-danmaku
+// @namespace    https://github.com/YiHx/migu-bili-danmaku
+// @version      1.0.9
+// @description  在咪咕视频网页版全屏从右到左滚动显示 B 站任意直播间实时弹幕 + 咪咕聊天室实时弹幕，支持防剧透延迟与全浏览器（Safari/Chrome/Edge/Firefox/移动端）全屏接管
+// @author       YiHx
+// @license      MIT
+// @icon         https://www.miguvideo.com/favicon.ico
 // @match        https://www.miguvideo.com/*
 // @match        https://m.miguvideo.com/*
 // @grant        GM_xmlhttpRequest
@@ -2489,7 +2491,7 @@
         <div id="mbd-panel">
           <div class="mbd-sec">
             <div class="mbd-sec-head">
-              <span>B 站直播间弹幕 <small style="opacity:0.55;font-weight:400">v1.0.8</small></span>
+              <span>B 站直播间弹幕 <small style="opacity:0.55;font-weight:400">v1.0.9</small></span>
               <label class="mbd-check">
                 <input type="checkbox" id="mbd-bili-en" /> 启用
               </label>
