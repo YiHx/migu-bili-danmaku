@@ -14,6 +14,11 @@
 // @grant        GM.xmlHttpRequest
 // @connect      api.bilibili.com
 // @connect      api.live.bilibili.com
+// @tag          咪咕视频
+// @tag          B站弹幕
+// @tag          弹幕
+// @tag          全屏
+// @tag          体育直播
 // @run-at       document-start
 // ==/UserScript==
 
