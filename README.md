@@ -1,5 +1,6 @@
 # 咪咕 × B站全屏滚动弹幕 (`migu-bili-danmaku`)
 
+[![ScriptCat](https://img.shields.io/badge/ScriptCat-国内一键安装-0284c7)](https://scriptcat.org/zh-CN/script-show-page/9448)
 [![Greasy Fork](https://img.shields.io/badge/Greasy%20Fork-一键安装-670000?logo=greasyfork&logoColor=white)](https://greasyfork.org/zh-CN/scripts/609329)
 [![License: MIT](https://img.shields.io/badge/License-MIT-0284c7.svg)](./LICENSE)
 [![Zero Dependency](https://img.shields.io/badge/Dependencies-0-16a34a.svg)](#技术原理)
@@ -28,6 +29,7 @@
 ## 安装方式（全平台全浏览器）
 
 ### 一键安装链接
+- **ScriptCat（脚本猫，国内直连推荐）**：[点击安装](https://scriptcat.org/zh-CN/script-show-page/9448)
 - **Greasy Fork（油叉）**：[点击安装](https://greasyfork.org/zh-CN/scripts/609329)
 - **GitHub Raw 直装**：[点击安装](https://raw.githubusercontent.com/YiHx/migu-bili-danmaku/main/migu-bili-danmaku.user.js)
 
